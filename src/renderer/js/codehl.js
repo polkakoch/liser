@@ -310,14 +310,48 @@ export function clearAllCode() {
 
 export function codeText(el) { return textMap(el).text; }
 
+// Большой блок подсвечиваем только около видимой части: каждая подсвеченная лексема — «живой» диапазон, который
+// браузер сдвигает при каждой правке и заново рисует; на тысячах строк это десятки миллисекунд на каждую букву
+export const BIG_CODE = 6000;
+const MARGIN_LINES = 80;
+
+function lineStarts(text) {
+  const out = [0];
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) out.push(i + 1);
+  return out;
+}
+
+// Видимые строки → диапазон символов (с запасом: строки бывают перенесены, а прокрутка досчитает остальное)
+function visibleSpan(el, text) {
+  const r = el.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight) return [0, 0];
+  const cs = getComputedStyle(el);
+  const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5 || 20;
+  const top = r.top + (parseFloat(cs.paddingTop) || 0);
+  const starts = (el._lines?.text === text ? el._lines : (el._lines = { text, starts: lineStarts(text) })).starts;
+  const first = Math.max(0, Math.floor(-top / lh) - MARGIN_LINES);
+  const last = Math.min(starts.length - 1, Math.ceil((innerHeight - top) / lh) + MARGIN_LINES);
+  return [starts[first], last + 1 < starts.length ? starts[last + 1] : text.length];
+}
+
+// Разбор на лексемы запоминаем: при прокрутке большого блока текст тот же — разбирать заново незачем
+function tokensOf(el, text, lang) {
+  const c = el._tok;
+  if (c && c.text === text && c.lang === lang) return c.tokens;
+  const tokens = [...tokenize(text, lang)];
+  el._tok = { text, lang, tokens };
+  return tokens;
+}
+
 export function highlightCode(el, lang) {
   clearCode(el);
   if (!supported || !lang || !LANGS[lang]) return;
   const { text, nodes } = textMap(el);
   if (!nodes.length || text.length > 300000) return;
+  const [from, to] = text.length > BIG_CODE ? visibleSpan(el, text) : [0, text.length];
   const list = [];
-  for (const [s, e, type] of tokenize(text, lang)) {
-    if (!type || e <= s) continue;
+  for (const [s, e, type] of tokensOf(el, text, lang)) {
+    if (!type || e <= s || e <= from || s >= to) continue;
     const r = new Range();
     const [sn, so] = point(nodes, s);
     const [en, eo] = point(nodes, e);

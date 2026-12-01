@@ -1,4 +1,4 @@
-import { uid, debounce, plainText } from './util.js';
+import { uid, debounce, plainText, escapeHtml } from './util.js';
 import { t, getLang } from './i18n.js';
 import { webApi } from './webapi.js';
 import { seedPage } from './seed.js';
@@ -10,13 +10,16 @@ export let index = null;
 export const settings = {
   theme: 'system', accent: 'blue', zoom: 1, lang: 'system', weekStart: 'auto',
   sidebarWidth: 260, sidebarCollapsed: false, closeToTray: true, autostart: false, sound: true, autoBackup: true,
-  defaultFont: 'sans', defaultFullWidth: false, hideDone: true, lastRoute: null,
+  defaultFont: 'sans', defaultFullWidth: false, hideDone: true, lastRoute: null, checkUpdates: true, wordHints: true,
 };
 export let info = {};
 
 const pages = new Map();   // id -> { blocks, cover, fullWidth, small, font } — кэш страниц
 const dirty = new Set();
-let indexDirty = false;
+let indexDirty = false;   // дерево, названия, напоминания — сохраняем сразу
+let metaDirty = false;    // только время правки страниц — дописываем не чаще раза в 5 секунд
+let lastIndexSave = 0;
+const META_EVERY = 5000;
 let light = null;          // id -> [{ id, type, text, checked, remind }] для поиска и задач
 let currentId = null;
 let saving = 0;
@@ -33,7 +36,11 @@ function emit(ev, ...args) { (listeners[ev] || []).forEach((fn) => fn(...args));
 
 /* ───────────── Загрузка и сохранение ───────────── */
 
+let preloaded = null; // последняя открытая страница, пришедшая вместе с данными запуска
+
 export function init(data) {
+  preloaded = data.lastPage || null;
+  delete data.lastPage;
   info = data;
   Object.assign(settings, data.settings || {});
   index = data.index;
@@ -41,6 +48,7 @@ export function init(data) {
     index = { version: 1, pages: {}, root: [], trash: [], reminders: [] };
     const seed = seedPage(getLang());
     createPage(null, seed.meta, seed.page);
+    info.fresh = true; // самый первый запуск — покажем приветствие
   }
   index.trash ||= [];
   index.reminders ||= [];
@@ -50,8 +58,10 @@ export function init(data) {
 }
 
 const saveSoon = debounce(() => flush(), 450);
+const saveMetaLater = debounce(() => flush(), META_EVERY);
 
-export async function flush() {
+// force: дописать и время правки сразу (окно прячется или теряет фокус)
+export async function flush(force) {
   saveSoon.cancel();
   if (frozen) return;
   const jobs = [];
@@ -62,7 +72,13 @@ export async function flush() {
     jobs.push(api.savePage(id, page));
   }
   dirty.clear();
-  if (indexDirty) { indexDirty = false; jobs.push(api.saveIndex(index)); }
+  // Индекс (дерево всех страниц) переписываем, только если изменилась структура — или раз в 5 секунд ради времени правки
+  if (indexDirty || (metaDirty && (force || Date.now() - lastIndexSave >= META_EVERY))) {
+    indexDirty = metaDirty = false;
+    lastIndexSave = Date.now();
+    saveMetaLater.cancel();
+    jobs.push(api.saveIndex(index));
+  } else if (metaDirty) saveMetaLater();
   if (!jobs.length) return;
   saving++;
   emit('status', 'saving');
@@ -74,27 +90,28 @@ export async function flush() {
 // Синхронный сброс перед закрытием окна
 export function flushSync() {
   saveSoon.cancel();
-  if (frozen || (!dirty.size && !indexDirty)) return;
+  if (frozen || (!dirty.size && !indexDirty && !metaDirty)) return;
   const list = [];
   for (const id of dirty) {
     const page = pages.get(id);
     if (page) { syncDerived(id, page); list.push({ id, data: page }); }
   }
   dirty.clear();
-  indexDirty = false;
+  indexDirty = metaDirty = false;
+  saveMetaLater.cancel();
   api.saveSync({ index, pages: list });
 }
 
 // Перед восстановлением из копии: больше ничего не записываем
-export function freeze() { saveSoon.cancel(); frozen = true; }
-export function unfreeze() { frozen = false; if (dirty.size || indexDirty) saveSoon(); }
+export function freeze() { saveSoon.cancel(); saveMetaLater.cancel(); frozen = true; }
+export function unfreeze() { frozen = false; if (dirty.size || indexDirty || metaDirty) saveSoon(); }
 
 export function touch(id, page) {
   if (page) pages.set(id, page);
   dirty.add(id);
   const m = index.pages[id];
   if (m) m.updated = Date.now();
-  indexDirty = true;
+  metaDirty = true;
   emit('status', 'dirty');
   saveSoon();
 }
@@ -117,7 +134,10 @@ export function weekStart() {
 
 export async function loadPage(id) {
   if (pages.has(id)) return pages.get(id);
-  const data = (await api.loadPage(id)) || {};
+  let raw;
+  if (preloaded?.id === id) { raw = preloaded.text; preloaded = null; } else raw = await api.loadPage(id);
+  let data = {};
+  try { data = (typeof raw === 'string' ? JSON.parse(raw) : raw) || {}; } catch { data = {}; }
   if (!Array.isArray(data.blocks)) data.blocks = [];
   if (pages.has(id)) return pages.get(id); // могла загрузиться параллельно
   pages.set(id, data);
@@ -142,17 +162,76 @@ export function linksIn(b) {
   return out;
 }
 
-const toLight = (blocks) => (blocks || []).map((b) => {
+/* Кэш по блокам: при наборе меняется один блок из тысяч — пересчитываем только его.
+   Ключ — страница и блок; блок считается тем же, пока не поменялись его поля (таблицы и напоминания при правке
+   заменяются новым объектом, поэтому достаточно сравнить ссылки). */
+const blockMemo = new Map();      // «страница:блок» → { поля…, lt — лёгкая запись, words — слова блока }
+const pageMemo = new Map();       // id страницы → Map(id блока → запись из blockMemo)
+
+function memoBlock(pageId, b) {
+  const key = pageId + ':' + b.id;
+  const m = blockMemo.get(key);
+  if (m && m.html === b.html && m.type === b.type && m.checked === !!b.checked && m.remind === b.remind
+    && m.rows === b.rows && m.caption === b.caption && m.page === b.page) return m;
   const links = linksIn(b);
-  return {
-    id: b.id, type: b.type, checked: !!b.checked, remind: b.remind,
-    text: b.type === 'table' ? tableText(b) : plainText(b.html) || b.caption || '',
-    ...(links.length && { links }),
+  const next = {
+    html: b.html, type: b.type, checked: !!b.checked, remind: b.remind, rows: b.rows, caption: b.caption, page: b.page,
+    lt: {
+      id: b.id, type: b.type, checked: !!b.checked, remind: b.remind,
+      text: b.type === 'table' ? tableText(b) : plainText(b.html) || b.caption || '',
+      ...(links.length && { links }),
+    },
+    words: null,
   };
-});
+  blockMemo.set(key, next);
+  return next;
+}
+
+// Пересчёт страницы: лёгкий индекс целиком из кэша, словарь — только разницей по изменившимся блокам
+function derivePage(id, blocks) {
+  const prev = pageMemo.get(id) || new Map();
+  const now = new Map();
+  const lts = new Array(blocks.length);
+  for (let i = 0; i < blocks.length; i++) {
+    const m = memoBlock(id, blocks[i]);
+    lts[i] = m.lt;
+    now.set(blocks[i].id, m);
+  }
+  if (vocab && vocabCounted(id)) {
+    for (const [bid, m] of prev) if (now.get(bid) !== m) applyWords(wordsOf(m), -1);
+    for (const [bid, m] of now) if (prev.get(bid) !== m) applyWords(wordsOf(m), 1);
+  }
+  for (const bid of prev.keys()) if (!now.has(bid)) blockMemo.delete(id + ':' + bid);
+  if (blocks.length) pageMemo.set(id, now); else pageMemo.delete(id);
+  return lts;
+}
+
+// Поисковый индекс и словарь подсказок обновляются не в момент сохранения (оно идёт каждые полсекунды набора),
+// а когда браузер свободен; кто читает их раньше — сначала досчитывает накопившееся (settleDerived)
+// Очередь хранит сам объект страницы: к моменту пересчёта её уже могли вытеснить из кэша страниц
+const derivedQueue = new Map();
+let derivedIdle = 0;
+function settleDerived() {
+  if (derivedIdle) { (window.cancelIdleCallback || clearTimeout)(derivedIdle); derivedIdle = 0; }
+  for (const [id, page] of derivedQueue) {
+    if (!index.pages[id]) { derivePage(id, []); light?.delete(id); continue; }
+    const lt = derivePage(id, page.blocks);
+    if (light) light.set(id, lt);
+  }
+  derivedQueue.clear();
+}
+function queueDerived(id, page) {
+  if (!light && !vocab) return;
+  derivedQueue.set(id, page);
+  if (!derivedIdle) {
+    derivedIdle = window.requestIdleCallback
+      ? requestIdleCallback(() => { derivedIdle = 0; settleDerived(); }, { timeout: 3000 })
+      : setTimeout(() => { derivedIdle = 0; settleDerived(); }, 800);
+  }
+}
 
 function syncDerived(id, page) {
-  if (light) light.set(id, toLight(page.blocks));
+  queueDerived(id, page);
   const old = new Map();
   const rest = [];
   for (const r of index.reminders) (r.pageId === id ? old.set(r.id, r) : rest.push(r));
@@ -175,11 +254,20 @@ function syncDerived(id, page) {
   }
 }
 
+let lightLoading = null;
 async function ensureLight() {
-  if (light) return;
-  const all = await api.allPages();
-  light = new Map(all.map((p) => [p.id, toLight(p.blocks)]));
-  for (const [id, page] of pages) light.set(id, toLight(page.blocks));
+  if (!light) {
+    // Один общий запрос, даже если поиск, задачи и словарь попросили индекс одновременно
+    lightLoading ||= api.allPages().then((all) => {
+      if (!light) {
+        light = new Map();
+        for (const p of all) light.set(p.id, derivePage(p.id, (pages.get(p.id) || p).blocks || []));
+        for (const [id, page] of pages) if (!light.has(id)) light.set(id, derivePage(id, page.blocks));
+      }
+    }).finally(() => { lightLoading = null; });
+    await lightLoading;
+  }
+  settleDerived();
 }
 
 export function markFired(ids) {
@@ -275,6 +363,7 @@ export function setMeta(id, patch) {
 export function trashPage(id) {
   const m = index.pages[id];
   if (!m || m.trashed) return;
+  vocabSubtree(id, -1);
   detach(id);
   m.trashed = Date.now();
   index.trash.unshift(id);
@@ -290,6 +379,7 @@ export function restorePage(id) {
   index.trash = index.trash.filter((x) => x !== id);
   if (m.parent && index.pages[m.parent] && !isTrashed(m.parent)) index.pages[m.parent].children.push(id);
   else { m.parent = null; index.root.push(id); }
+  vocabSubtree(id, 1);
   touchIndex();
   emit('tree');
   emit('reminders');
@@ -301,6 +391,7 @@ export function purgePage(id) {
   const drop = [];
   const collect = (pid) => { drop.push(pid); (index.pages[pid]?.children || []).forEach(collect); };
   collect(id);
+  if (!isTrashed(id)) vocabSubtree(id, -1);
   if (!m.trashed) detach(id);
   const gone = new Set(drop);
   for (const pid of drop) {
@@ -308,6 +399,8 @@ export function purgePage(id) {
     pages.delete(pid);
     dirty.delete(pid);
     light?.delete(pid);
+    derivedQueue.delete(pid);
+    derivePage(pid, []); // кэш блоков и словарь: страницы больше нет (isTrashed → словарь не трогается повторно)
     api.deletePage(pid);
   }
   index.trash = index.trash.filter((x) => !gone.has(x));
@@ -354,6 +447,162 @@ export async function duplicatePage(id) {
 }
 
 /* ───────────── Точечные правки блоков (из списков задач и напоминаний) ───────────── */
+
+// Невыполненные задачи для виджета: из лёгкого индекса, без чтения страниц с диска при каждом изменении
+export async function widgetTodos(pageId, limit = 120) {
+  await ensureLight();
+  const out = [];
+  const take = (m) => {
+    for (const b of light.get(m.id) || []) {
+      if (b.type !== 'todo' || b.checked || !b.text.trim()) continue;
+      out.push({ p: m.id, b: b.id, t: b.text.trim().slice(0, 240), pt: m.title || t('untitled'), r: b.remind?.at || 0 });
+      if (out.length >= limit) return;
+    }
+  };
+  if (pageId && index.pages[pageId] && !isTrashed(pageId)) take(index.pages[pageId]);
+  else walk((m) => { if (out.length < limit) take(m); });
+  return out;
+}
+
+// Новая задача в конец страницы (перед пустыми строками внизу)
+export async function addTodo(pageId, text) {
+  const page = await loadPage(pageId);
+  if (!page) return null;
+  const b = { id: uid(), type: 'todo', html: escapeHtml(text) };
+  let i = page.blocks.length;
+  while (i > 0 && page.blocks[i - 1].type === 'p' && !plainText(page.blocks[i - 1].html).trim()) i--;
+  page.blocks.splice(i, 0, b);
+  touch(pageId, page);
+  return b.id;
+}
+
+/* ───────────── Словарь для подсказок при наборе ───────────── */
+
+// Слова из всех заметок: сколько раз встречается каждое и на каких страницах.
+// Обновляется по одной странице при сохранении, поэтому подсказка не пересчитывает все заметки.
+let vocab = null;                 // слово в нижнем регистре → { w: как писать, n: всего }
+const buckets = new Map();        // первые две буквы → Set слов: подсказка смотрит только свою корзину, а не весь словарь
+const WORD_RE = /\p{L}[\p{L}\p{M}'’-]*\p{L}/gu;
+const MIN_WORD = 4;
+
+// Слова одного блока (считаются один раз и хранятся в кэше блока): слово в нижнем регистре → [сколько, как писать]
+const NO_WORDS = new Map();
+function wordsOf(m) {
+  if (m.words) return m.words;
+  const lt = m.lt;
+  if (lt.type === 'code' || lt.type === 'draw' || !lt.text) return (m.words = NO_WORDS);
+  const out = new Map();
+  for (const x of lt.text.matchAll(WORD_RE)) {
+    const w = x[0];
+    if (w.length < MIN_WORD || w.length > 40) continue;
+    const k = w.toLowerCase();
+    const e = out.get(k);
+    if (e) { e[0]++; if (w === k) e[1] = w; } else out.set(k, [1, w]);
+  }
+  return (m.words = out.size ? out : NO_WORDS);
+}
+
+function applyWords(words, sign) {
+  if (!words.size) return;
+  for (const [k, [c, w]] of words) {
+    let e = vocab.get(k);
+    if (!e) {
+      if (sign < 0) continue;
+      vocab.set(k, (e = { w, n: 0 }));
+      const key = k.slice(0, 2);
+      let set = buckets.get(key);
+      if (!set) buckets.set(key, (set = new Set()));
+      set.add(k);
+    } else if (sign > 0 && e.w !== w && w === k) e.w = w; // строчная форма важнее заглавной из начала предложения
+    e.n += sign * c;
+    if (e.n <= 0) { vocab.delete(k); buckets.get(k.slice(0, 2))?.delete(k); }
+  }
+}
+
+// Словарь строится порциями по ~8 мс с паузами — без длинных задач, которые чувствовались бы при наборе.
+// Пока он строится, подсказки уже работают по тому, что успело войти; правки ещё не учтённых страниц
+// не применяются разницей — эти страницы просто будут посчитаны целиком в своё время.
+let vocabBuild = null;
+const vocabDone = new Set();      // страницы, уже вошедшие в словарь, пока он строится
+const vocabCounted = (id) => (!vocabBuild || vocabDone.has(id)) && !isTrashed(id);
+
+// Страница (с вложенными) уходит в корзину или возвращается: её слова убираются из словаря или возвращаются
+function vocabSubtree(id, sign) {
+  if (!vocab) return;
+  const visit = (pid) => {
+    const memo = pageMemo.get(pid);
+    if (memo && (!vocabBuild || vocabDone.has(pid))) for (const m of memo.values()) applyWords(wordsOf(m), sign);
+    for (const c of index.pages[pid]?.children || []) visit(c);
+  };
+  visit(id);
+}
+
+export function ensureVocab() {
+  if (vocab && !vocabBuild) return Promise.resolve();
+  vocabBuild ||= (async () => {
+    await ensureLight();
+    vocab = new Map();
+    vocabDone.clear();
+    const pause = () => new Promise((r) => setTimeout(r, 0));
+    let todo;
+    // Слова — из кэша блоков, который уже собран для поиска: заметки второй раз не читаются
+    while ((todo = [...pageMemo.keys()].filter((id) => !vocabDone.has(id))).length) {
+      let until = performance.now() + 8;
+      for (const id of todo) {
+        const snap = pageMemo.get(id);
+        if (snap && !isTrashed(id)) {
+          // Длинную страницу тоже делим на порции; если её успели поправить, досчитываем разницу
+          for (const m of snap.values()) {
+            applyWords(wordsOf(m), 1);
+            if (performance.now() > until) { await pause(); until = performance.now() + 8; }
+          }
+          const cur = pageMemo.get(id);
+          if (cur !== snap) {
+            for (const [bid, m] of snap) if (cur?.get(bid) !== m) applyWords(wordsOf(m), -1);
+            if (cur) for (const [bid, m] of cur) if (snap.get(bid) !== m) applyWords(wordsOf(m), 1);
+          }
+        }
+        vocabDone.add(id);
+        if (performance.now() > until) { await pause(); until = performance.now() + 8; }
+      }
+    }
+    vocabDone.clear();
+    vocabBuild = null;
+  })();
+  return vocabBuild;
+}
+
+// Слова самой открытой страницы — чтобы не подсказывать то, что встречается только на ней.
+// Считаются по запросу и запоминаются, пока страница не изменилась.
+let mineCache = { id: null, memo: null, map: null };
+function pageWords(pageId) {
+  const memo = pageMemo.get(pageId);
+  if (!memo) return null;
+  if (mineCache.id === pageId && mineCache.memo === memo) return mineCache.map;
+  const map = new Map();
+  for (const m of memo.values()) for (const [k, [c]] of wordsOf(m)) map.set(k, (map.get(k) || 0) + c);
+  mineCache = { id: pageId, memo, map };
+  return map;
+}
+
+// До limit слов, которые начинаются с prefix и встречаются в ДРУГИХ заметках (не только на этой странице)
+export function suggestWords(prefix, pageId, limit = 5) {
+  if (!vocab || prefix.length < 2) return [];
+  settleDerived();
+  const k = prefix.toLowerCase();
+  const mine = pageId ? pageWords(pageId) : null;
+  const hits = [];
+  for (const key of buckets.get(k.slice(0, 2)) || []) {
+    const e = vocab.get(key);
+    if (!e || key.length <= k.length || !key.startsWith(k)) continue;
+    const other = e.n - (mine?.get(key) || 0);
+    if (other > 0) hits.push([e.w, other]);
+  }
+  hits.sort((a, b) => b[1] - a[1] || a[0].length - b[0].length);
+  // Регистр как у набранного: «Прив» → «Привет», «прив» → «привет»
+  const up = prefix[0] !== prefix[0].toLowerCase();
+  return hits.slice(0, limit).map(([w]) => (up ? w[0].toUpperCase() + w.slice(1) : w));
+}
 
 export async function updateBlock(pageId, blockId, patch) {
   const page = await loadPage(pageId);

@@ -1,8 +1,9 @@
 import { h, clamp, isRtlDoc } from './util.js';
-import { icon } from './icons.js';
+import { icon, iconNode } from './icons.js';
 import { t } from './i18n.js';
 import * as store from './store.js';
 import { menu, toast, pointRect } from './ui.js';
+import { importItems } from './importer.js';
 
 export function mountSidebar(root, app) {
   const favBox = h('div', { class: 'side-section' });
@@ -36,18 +37,19 @@ export function mountSidebar(root, app) {
 
   /* ── Дерево ── */
 
+  const tMore = t('side.more'), tAdd = t('side.addChild');
   function row(m, depth, fav) {
     const kids = m.children?.length > 0;
     return h('div', {
       class: 'row' + (app.route.type === 'page' && app.route.id === m.id ? ' active' : ''),
       'data-id': m.id, role: 'treeitem', style: { paddingInlineStart: 6 + depth * 14 + 'px' }, ...(fav && { 'data-fav': '1' }),
     },
-      h('button', { class: 'row-tw' + (m.open ? ' open' : '') + (kids || fav ? '' : ' leaf'), html: icon('chev', 14), 'data-act': 'toggle' }),
-      h('span', { class: 'row-ico', html: m.icon ? '' : icon('page', 16) }, m.icon || ''),
+      h('button', { class: 'row-tw' + (m.open ? ' open' : '') + (kids || fav ? '' : ' leaf'), 'data-act': 'toggle' }, iconNode('chev', 14)),
+      h('span', { class: 'row-ico' }, m.icon || iconNode('page', 16)),
       h('span', { class: 'row-title' }, m.title || t('untitled')),
       h('span', { class: 'row-acts' },
-        h('button', { class: 'icon-btn small', title: t('side.more'), html: icon('dots', 14), 'data-act': 'menu' }),
-        h('button', { class: 'icon-btn small', title: t('side.addChild'), html: icon('plus', 14), 'data-act': 'add' })));
+        h('button', { class: 'icon-btn small', title: tMore, 'data-act': 'menu' }, iconNode('dots', 14)),
+        h('button', { class: 'icon-btn small', title: tAdd, 'data-act': 'add' }, iconNode('plus', 14))));
   }
 
   function build(ids, depth, out) {
@@ -104,6 +106,12 @@ export function mountSidebar(root, app) {
       { icon: 'text', label: t('pm.rename'), onClick: () => app.renamePage(id) },
       { icon: 'plus', label: t('pm.child'), onClick: () => app.newPage(id) },
       { icon: 'copy', label: t('pm.duplicate'), onClick: async () => { const nid = await store.duplicatePage(id); if (nid) app.navigate({ type: 'page', id: nid }); } },
+      { icon: 'upload', label: t('imp.here'), sub: importItems(app, { parentId: id }) },
+      store.api.isDesktop && { icon: 'todo', label: store.settings.widgetPage === id ? t('widget.pageOff') : t('widget.page'), onClick: () => {
+        const on = store.settings.widgetPage !== id;
+        store.setSettings({ widgetPage: on ? id : null });
+        if (on) store.api.toggleWidget(true);
+      } },
       { sep: true },
       { icon: 'trash', label: t('pm.trash'), danger: true, onClick: () => app.trashPage(id) },
     ]);
@@ -198,5 +206,13 @@ export function mountSidebar(root, app) {
   });
 
   render();
-  return { render: schedule, updateBadge, destroy: () => offs.forEach((off) => off()) };
+  // Подсветка открытой страницы без перестройки всего дерева (при переходах дерево не меняется)
+  function setActive() {
+    for (const el of tree.querySelectorAll('.row.active')) el.classList.remove('active');
+    for (const el of favBox.querySelectorAll('.row.active')) el.classList.remove('active');
+    if (app.route.type === 'page') for (const el of root.querySelectorAll(`.row[data-id="${app.route.id}"]`)) el.classList.add('active');
+    root.querySelectorAll('[data-nav]').forEach((el) => el.classList.toggle('active', el.dataset.nav === app.route.type));
+  }
+
+  return { render: schedule, setActive, updateBadge, destroy: () => offs.forEach((off) => off()) };
 }

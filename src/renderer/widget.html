@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Liser</title>
+  <link rel="stylesheet" href="css/widget.css">
+</head>
+<body>
+  <div class="card" id="card">
+    <header class="head">
+      <span class="logo">L</span>
+      <span class="title" id="title"></span>
+      <span class="count" id="count" hidden></span>
+      <button class="hb" id="fold" type="button"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 14.5 5-5 5 5"/></svg></button>
+      <button class="hb" id="pin" type="button"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4.5h6M10 4.5v5L7 13h10l-3-3.5v-5M12 13v6.5"/></svg></button>
+      <button class="hb" id="close" type="button"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+    </header>
+    <div class="fold-body" id="foldBody">
+    <div class="list" id="list"></div>
+    <div class="empty" id="empty" hidden>
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/></svg>
+      <span id="emptyText"></span>
+    </div>
+    <form class="add" id="add" autocomplete="off">
+      <span class="plus">+</span>
+      <input id="addInput" maxlength="500" spellcheck="false">
+    </form>
+    <div class="keyhint" id="keyhint" hidden></div>
+    </div>
+  </div>
+  <script src="js/widget.js"></script>
+</body>
+</html>

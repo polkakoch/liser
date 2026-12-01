@@ -1,7 +1,7 @@
 'use strict';
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
-const EVENTS = ['reminder', 'navigate', 'flush', 'new-page'];
+const EVENTS = ['reminder', 'navigate', 'flush', 'new-page', 'update', 'widget-state', 'widget-check', 'widget-add'];
 
 contextBridge.exposeInMainWorld('api', {
   isDesktop: true,
@@ -26,6 +26,11 @@ contextBridge.exposeInMainWorld('api', {
   restore: (dir) => ipcRenderer.invoke('backup:restore', dir),
   openExternal: (url) => ipcRenderer.invoke('open:external', url),
   openDataDir: () => ipcRenderer.invoke('open:datadir'),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  toggleWidget: (force) => ipcRenderer.invoke('widget:toggle', force),
+  widgetData: (data) => ipcRenderer.send('widget:data', data),
+  widgetHotkeys: () => ipcRenderer.invoke('widget:hotkeys'),
+  setWidgetHotkey: (key) => ipcRenderer.invoke('widget:hotkey', key),
   on: (channel, fn) => {
     if (EVENTS.includes(channel)) ipcRenderer.on(channel, (_e, ...args) => fn(...args));
   },

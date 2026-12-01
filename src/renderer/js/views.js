@@ -4,9 +4,11 @@ import { t, tn, LANGS } from './i18n.js';
 import * as store from './store.js';
 import { modal, popover, datePicker, confirmBox, toast } from './ui.js';
 import { toMarkdown } from './editor.js';
+import { importMenu } from './importer.js';
 
 const pageIcon = (m) => h('span', { class: 'row-ico', html: m?.icon ? '' : icon('page', 16) }, m?.icon || '');
 const pageTitle = (m) => m?.title || t('untitled');
+const REPO_URL = 'https://github.com/polkakoch/liser';
 const remindChip = (r, cls = '') => h('span', {
   class: 'chip remind ' + cls,
   html: icon(r.repeat ? 'repeat' : 'bell', 12) + `<span>${escapeHtml(fmtRemind(r.at))}</span>`,
@@ -51,8 +53,28 @@ export function openSearch(app) {
     cur = 0;
     draw(q);
   };
+  // Подсказки слов из заметок: дописывают начатое слово, как в поисковике (Tab — первое)
+  const words = h('div', { class: 'search-words', hidden: true });
+  let wordList = [], wordPrefix = '';
+  const pickWord = (w) => {
+    input.value = input.value.slice(0, input.value.length - wordPrefix.length) + w + ' ';
+    words.hidden = true;
+    input.focus();
+    run();
+  };
+  const suggest = () => {
+    const m = store.settings.wordHints === false ? null : /\p{L}[\p{L}\p{M}'’-]*$/u.exec(input.value);
+    wordPrefix = m ? m[0] : '';
+    wordList = wordPrefix.length >= 2 ? store.suggestWords(wordPrefix, null, 6) : [];
+    words.hidden = !wordList.length;
+    words.replaceChildren(...wordList.map((w) => h('button', { class: 'chip-btn', onmousedown: (e) => { e.preventDefault(); pickWord(w); } },
+      h('b', null, w.slice(0, wordPrefix.length)), w.slice(wordPrefix.length))));
+  };
+  store.ensureVocab();
   input.addEventListener('input', debounce(run, 90));
+  input.addEventListener('input', suggest);
   input.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab' && !e.shiftKey && wordList.length && !words.hidden) { e.preventDefault(); pickWord(wordList[0]); return; }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!results.length) return;
@@ -62,7 +84,7 @@ export function openSearch(app) {
     } else if (e.key === 'Enter' && results[cur]) { e.preventDefault(); go(results[cur]); }
   });
 
-  const m = modal([h('div', { class: 'search-head' }, h('span', { class: 'search-ico', html: icon('search', 18) }), input, h('kbd', null, 'Esc')), list], { class: 'search' });
+  const m = modal([h('div', { class: 'search-head' }, h('span', { class: 'search-ico', html: icon('search', 18) }), input, h('kbd', null, 'Esc')), words, list], { class: 'search' });
   run();
   input.focus();
 }
@@ -245,6 +267,10 @@ export async function exportAll() {
 /* ───────────── Настройки ───────────── */
 
 const ACCENTS = ['blue', 'purple', 'green', 'orange', 'pink', 'red', 'gray'];
+const STYLES = [['classic', 'look.classic'], ['soft', 'look.soft'], ['crisp', 'look.crisp'], ['paper', 'look.paper']];
+const BUTTONS = [['default', 'btns.default'], ['filled', 'btns.filled'], ['outline', 'btns.outline'], ['pill', 'btns.pill'], ['raised', 'btns.raised']];
+const WALLS = ['aurora', 'sunset', 'ocean', 'forest', 'peach', 'graphite'];
+const EFFECTS = ['clear', 'glass', 'liquid', 'frost', 'film'];
 const SECTIONS = [
   ['appearance', 'palette', 'set.appearance'], ['language', 'globe', 'set.language'], ['editor', 'text', 'set.editor'],
   ['notifications', 'bell', 'set.notifications'], ['data', 'archive', 'set.data'], ['keys', 'keyboard', 'set.keys'], ['about', 'info', 'set.about'],
@@ -297,8 +323,44 @@ export function openSettings(app, section = 'appearance') {
         class: 'accent-dot' + (s.accent === a ? ' on' : ''), 'data-accent': a, title: t('color.' + a),
         onclick: (e) => { accents.querySelector('.on')?.classList.remove('on'); e.currentTarget.classList.add('on'); app.setAccent(a); },
       })));
+      // Карточки-превью: стиль и кнопки видно до выбора
+      const cards = (items, value, cls, onPick) => {
+        const grid = h('div', { class: 'look-grid' });
+        const draw = (v) => grid.replaceChildren(...items.map(([val, key]) => h('button', {
+          class: 'look-card' + (val === v ? ' on' : ''), onclick: () => { draw(val); onPick(val); },
+        }, h('span', { class: `look-demo ${cls}-${val}` }, t('look.demo')), h('span', null, t(key)))));
+        draw(value);
+        return grid;
+      };
+      const wp = s.wallpaper;
+      const wallSw = (val, label, extra) => h('button', {
+        class: 'wall-sw' + ((!val && !wp) || (val && wp && wp.kind === val.kind && (wp.value ?? wp.src) === (val.value ?? val.src)) ? ' on' : ''),
+        title: label, onclick: () => { app.setLook({ wallpaper: val }); show('appearance', true); },
+      }, val && h('div', { class: 'wall-img', ...(val.kind === 'preset' ? { 'data-wp': val.value } : { style: { backgroundImage: `url("${store.api.assetUrl(val.src)}")` } }) }), extra);
+      const walls = h('div', { class: 'wall-grid' },
+        wallSw(null, t('wall.none'), h('span', null, t('wall.none'))),
+        ...WALLS.map((w) => wallSw({ kind: 'preset', value: w }, t('wall.' + w))),
+        wp?.kind === 'img' && wallSw(wp, t('wall.mine')),
+        h('button', { class: 'wall-sw', title: t('wall.pick'), onclick: async () => {
+          const [src] = await store.api.pickImages(false);
+          if (src) { app.setLook({ wallpaper: { kind: 'img', src } }); show('appearance', true); }
+        } }, h('span', { html: icon('image', 18) })));
+      const range = (key, min, max, step, def, fmt) => {
+        const val = h('span', { class: 'range-val' }, fmt(s[key] ?? def));
+        const input = h('input', { type: 'range', class: 'range', min, max, step, value: s[key] ?? def });
+        // Пока тянут — только показываем, на диск пишем, когда отпустили
+        input.addEventListener('input', () => { val.textContent = fmt(+input.value); app.setLook({ [key]: +input.value }, false); });
+        input.addEventListener('change', () => app.setLook({ [key]: +input.value }));
+        return h('div', { class: 'range-row' }, input, val);
+      };
       return [
         line(t('set.theme'), t('set.themeDesc'), seg([['system', t('theme.system'), 'monitor'], ['light', t('theme.light'), 'sun'], ['dark', t('theme.dark'), 'moon']], s.theme, (v) => app.setTheme(v)), true),
+        line(t('look.style'), t('look.styleDesc'), cards(STYLES, s.style || 'classic', 's', (v) => app.setLook({ style: v })), true),
+        line(t('look.buttons'), null, cards(BUTTONS, s.buttons || 'default', 'b', (v) => app.setLook({ buttons: v })), true),
+        line(t('wall.title'), t('wall.desc'), walls, true),
+        wp && line(t('wall.effect'), t('wall.effectDesc'), seg(EFFECTS.map((e) => [e, t('fx.' + e)]), s.wallEffect || 'glass', (v) => app.setLook({ wallEffect: v })), true),
+        wp && line(t('wall.blur'), null, range('wallBlur', 0, 100, 1, 45, (v) => v + '%')),
+        wp && line(t('wall.panel'), t('wall.panelDesc'), range('wallPanel', 0.3, 0.97, 0.01, 0.72, (v) => Math.round(v * 100) + '%')),
         line(t('set.accent'), t('set.accentDesc'), accents),
         line(t('set.zoom'), t('set.zoomDesc'), h('div', { class: 'zoom' },
           h('button', { class: 'icon-btn', html: icon('minus', 16), title: t('zoom.out'), onclick: () => zoomBy(-0.1) }), zoomLabel,
@@ -321,6 +383,7 @@ export function openSettings(app, section = 'appearance') {
       return [
         line(t('set.font'), null, fonts),
         line(t('set.fullWidth'), t('set.fullWidthDesc'), sw('defaultFullWidth')),
+        line(t('sug.setting'), t('sug.settingDesc'), sw('wordHints')),
       ];
     },
     notifications() {
@@ -328,11 +391,30 @@ export function openSettings(app, section = 'appearance') {
         line(t('set.sound'), null, sw('sound')),
         desktop && line(t('set.tray'), t('set.trayDesc'), sw('closeToTray')),
         desktop && line(t('set.autostart'), t('set.autostartDesc'), sw('autostart')),
+        desktop && line(t('widget.toggle'), t('widget.toggleDesc'), (() => {
+          const el = h('button', { class: 'switch' + (s.widget?.open ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.widget?.open) });
+          el.addEventListener('click', async () => {
+            const on = await store.api.toggleWidget(!el.classList.contains('on'));
+            s.widget = { ...(s.widget || {}), open: on };
+            el.classList.toggle('on', on);
+            el.setAttribute('aria-checked', String(on));
+          });
+          return el;
+        })()),
+        desktop && line(t('widget.hotkey'), t('widget.hotkeyDesc'), seg(
+          [['CommandOrControl+Alt+L', 'Ctrl+Alt+L'], ['CommandOrControl+Alt+Space', 'Ctrl+Alt+Space'], ['Alt+Q', 'Alt+Q'], ['off', t('widget.hotkeyOff')]],
+          s.widgetHotkey || 'CommandOrControl+Alt+L',
+          async (k) => {
+            s.widgetHotkey = k;
+            const r = await store.api.setWidgetHotkey(k);
+            if (r && !r.ok) toast(t('widget.hotkeyBusy'));
+          }), true),
       ];
     },
     data() {
       return [
         line(t('set.folder'), store.info.dataDir || '', desktop && btn('folder', t('set.openFolder'), () => store.api.openDataDir())),
+        line(t('set.import'), t('set.importDesc'), btn('upload', t('set.importBtn'), (e) => importMenu(e.currentTarget, app, { onDone: () => m.close() }))),
         line(t('set.exportAll'), t('set.exportAllDesc'), btn('download', t('set.export'), () => exportAll())),
         desktop && line(t('set.backup'), t('set.backupDesc'), btn('archive', t('set.backupCreate'), async () => {
           await store.flush();
@@ -346,20 +428,37 @@ export function openSettings(app, section = 'appearance') {
       return [h('div', { class: 'keys' }, KEYS.map(([k, key]) => h('div', { class: 'key-row' }, h('span', null, t(key)), h('kbd', null, k))))];
     },
     about() {
+      const updStatus = h('span', null, t('set.version', { v: store.info.version || '—' }));
       return [h('div', { class: 'about' },
         h('img', { class: 'about-logo', src: 'img/icon.png', alt: '' }),
         h('div', { class: 'about-name' }, 'Liser'),
         h('div', { class: 'about-ver' }, t('set.version', { v: store.info.version || '—' })),
-        h('div', { class: 'about-text' }, t('set.aboutText')))];
+        h('div', { class: 'about-text' }, t('set.aboutText')),
+        h('div', { class: 'about-links' },
+          h('button', { class: 'btn', html: icon('external', 15) + `<span>${escapeHtml(t('about.site'))}</span>`, onclick: () => store.api.openExternal(REPO_URL) }),
+          h('button', { class: 'btn', html: icon('bulb', 15) + `<span>${escapeHtml(t('about.feedback'))}</span>`, onclick: () => store.api.openExternal(REPO_URL + '/issues/new') }),
+          h('button', { class: 'btn', html: icon('star', 15) + `<span>${escapeHtml(t('wl.again'))}</span>`, onclick: () => { m.close(); app.openWelcome(); } }))),
+      desktop && line(t('upd.auto'), t('upd.autoDesc'), sw('checkUpdates')),
+      desktop && line(t('upd.title'), updStatus, btn('refresh', t('upd.check'), async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        updStatus.textContent = t('upd.checking');
+        const r = await store.api.checkUpdate();
+        b.disabled = false;
+        updStatus.replaceChildren(!r || r.error ? t('upd.error') : r.available
+          ? h('a', { href: '#', class: 'about-upd', onclick: (ev) => { ev.preventDefault(); store.api.openExternal(r.url); } }, t('upd.available', { v: r.version }))
+          : t('upd.latest'));
+      }))];
     },
   };
 
-  function show(id) {
+  function show(id, keepScroll) {
+    const top = body.scrollTop;
     section = id;
     nav.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.sec === id));
     const [, , key] = SECTIONS.find((x) => x[0] === id);
-    body.replaceChildren(h('h2', { class: 'set-h' }, t(key)), ...render[id]());
-    body.scrollTop = 0;
+    body.replaceChildren(h('h2', { class: 'set-h' }, t(key)), ...render[id]().filter(Boolean));
+    body.scrollTop = keepScroll ? top : 0;
   }
 
   nav.append(h('div', { class: 'set-nav-title' }, t('set.title')),

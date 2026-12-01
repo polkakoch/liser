@@ -1,6 +1,6 @@
 'use strict';
 const {
-  app, BrowserWindow, ipcMain, protocol, Notification, Tray, Menu, shell, dialog, nativeTheme, screen,
+  app, BrowserWindow, ipcMain, protocol, Notification, Tray, Menu, shell, dialog, nativeTheme, screen, net, globalShortcut,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -17,6 +17,11 @@ const START_HIDDEN = process.argv.includes('--hidden');
 // Хуки самопроверки (скриншот и выполнение кода в окне) работают только при запуске из исходников
 const SELFTEST = !app.isPackaged && process.env.LISER_SHOT ? { shot: process.env.LISER_SHOT, eval: process.env.LISER_EVAL } : null;
 const DATA_OVERRIDE = !app.isPackaged ? process.env.LISER_DATA : null;
+if (SELFTEST && process.env.LISER_GC) app.commandLine.appendSwitch('js-flags', '--expose-gc');
+// Инструменты замера скорости — только при запуске из исходников с LISER_PROFILE, в установленном Liser не грузятся
+const DEV = !app.isPackaged && process.env.LISER_PROFILE ? require('./devprofile.js') : null;
+// Тестовый запуск из исходников — со своим профилем, чтобы не упираться в уже открытый установленный Liser
+if (DATA_OVERRIDE) app.setPath('userData', path.join(DATA_OVERRIDE, 'profile'));
 
 const MIME = {
   html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
@@ -35,6 +40,7 @@ const TEXT = {
     cut: 'Вырезать', copy: 'Копировать', paste: 'Вставить', selectAll: 'Выделить всё', copyImage: 'Копировать картинку',
     pickImages: 'Выберите картинки', images: 'Картинки', exportFolder: 'Куда сохранить экспорт', backupFolder: 'Куда сохранить резервную копию',
     restoreFolder: 'Выберите папку с резервной копией', exportName: 'Liser экспорт', backupName: 'Liser копия',
+    widget: 'Виджет задач', widgetTitle: 'Задачи',
     bgTitle: 'Liser работает в фоне', bgText: 'Напоминания продолжат приходить. Выйти можно через значок в трее.',
   },
   en: {
@@ -42,13 +48,15 @@ const TEXT = {
     cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select all', copyImage: 'Copy image',
     pickImages: 'Choose images', images: 'Images', exportFolder: 'Where to save the export', backupFolder: 'Where to save the backup',
     restoreFolder: 'Choose a backup folder', exportName: 'Liser export', backupName: 'Liser backup',
+    widget: 'Tasks widget', widgetTitle: 'Tasks',
     bgTitle: 'Liser is running in the background', bgText: 'Reminders will keep coming. Quit from the tray icon.',
   },
   he: {
     open: 'פתיחת Liser', newPage: 'פתק חדש', quit: 'יציאה', untitled: 'ללא כותרת', reminder: 'תזכורת',
     cut: 'גזירה', copy: 'העתקה', paste: 'הדבקה', selectAll: 'בחירת הכול', copyImage: 'העתקת התמונה',
     pickImages: 'בחירת תמונות', images: 'תמונות', exportFolder: 'היכן לשמור את הייצוא', backupFolder: 'היכן לשמור את הגיבוי',
-    restoreFolder: 'בחירת תיקיית גיבוי', exportName: 'Liser ייצוא', backupName: 'Liser גיבוי',
+    restoreFolder: 'בחירת תיקיית גיבוי', exportName: 'ייצוא Liser', backupName: 'גיבוי Liser',
+    widget: 'וידג׳ט משימות', widgetTitle: 'משימות',
     bgTitle: 'Liser פועל ברקע', bgText: 'התזכורות ימשיכו להגיע. אפשר לצאת דרך הסמל במגש.',
   },
 };
@@ -69,11 +77,13 @@ function detectSystemLang() {
 }
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'liser', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+  { scheme: 'liser', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
 ]);
 
 let DATA, PAGES, ASSETS, BACKUPS, INDEX_FILE, SETTINGS_FILE;
 let win = null;
+// Последняя открытая страница читается с диска сразу при запуске, пока Electron поднимает окно
+let prefetched = null;
 let tray = null;
 let quitting = false;
 let rendererReady = false;
@@ -81,6 +91,7 @@ let index = null;
 let settings = {
   theme: 'system', zoom: 1, lang: 'system', sidebarWidth: 260, sidebarCollapsed: false, sound: true,
   closeToTray: true, autostart: false, autoBackup: true, lastRoute: null, bounds: null, maximized: false,
+  checkUpdates: true, updateNotified: null, widget: null,
 };
 
 /* ───────────── Хранилище: атомарная запись с очередью на файл ───────────── */
@@ -275,7 +286,7 @@ function createWindow() {
       }
     }
   });
-  win.on('closed', () => { win = null; });
+  win.on('closed', () => { win = null; if (widget && !widget.isDestroyed()) widget.destroy(); });
 
   const wc = win.webContents;
   wc.on('will-navigate', (e) => e.preventDefault());
@@ -295,6 +306,7 @@ function createWindow() {
     if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
   });
 
+  DEV?.startTrace(win);
   win.loadURL('liser://app/index.html');
 
   if (SELFTEST) {
@@ -305,6 +317,14 @@ function createWindow() {
       for (let i = 0; i < 4; i++) {
         try { fs.writeFileSync(SELFTEST.shot, (await wc.capturePage()).toPNG()); break; } catch { await new Promise((r) => setTimeout(r, 800)); }
       }
+      if (widget && !widget.isDestroyed()) {
+        if (process.env.LISER_WEVAL) {
+          try { fs.writeFileSync(SELFTEST.shot + '.widget.json', JSON.stringify(await widget.webContents.executeJavaScript(process.env.LISER_WEVAL))); } catch (err) { fs.writeFileSync(SELFTEST.shot + '.widget.json', String(err)); }
+          await new Promise((r) => setTimeout(r, 2500));
+        }
+        try { fs.writeFileSync(SELFTEST.shot.replace(/\.png$/i, '') + '-widget.png', (await widget.webContents.capturePage()).toPNG()); } catch {}
+      }
+      await DEV?.endTrace(win);
       quitting = true;
       app.quit();
     }, 2500));
@@ -319,6 +339,202 @@ function showWindow() {
   win.focus();
 }
 
+/* ───────────── Обновления ───────────── */
+
+// Liser спрашивает у GitHub только номер последнего релиза — ни заметки, ни что-либо о пользователе не отправляются
+const REPO = 'polkakoch/liser';
+const verParts = (v) => String(v).replace(/^v/, '').split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+function isNewer(latest, current) {
+  const a = verParts(latest), b = verParts(current);
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  return String(current).includes('-') && !String(latest).includes('-'); // релиз новее своей беты
+}
+async function checkUpdate() {
+  try {
+    const res = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'Liser' },
+    });
+    if (!res.ok) return { error: true };
+    const rel = await res.json();
+    const version = String(rel.tag_name || '').replace(/^v/, '');
+    const url = String(rel.html_url || '').startsWith('https://github.com/') ? rel.html_url : `https://github.com/${REPO}/releases/latest`;
+    return { available: !!version && isNewer(version, app.getVersion()), version, current: app.getVersion(), url };
+  } catch {
+    return { error: true };
+  }
+}
+async function autoCheckUpdate() {
+  if (!app.isPackaged || SELFTEST || settings.checkUpdates === false) return;
+  const r = await checkUpdate();
+  // О каждой версии напоминаем один раз; дальше она видна в «О программе»
+  if (!r.available || settings.updateNotified === r.version || !win || win.isDestroyed()) return;
+  settings.updateNotified = r.version;
+  saveSettings();
+  win.webContents.send('update', r);
+}
+
+/* ───────────── Виджет задач на рабочем столе ───────────── */
+
+// Отдельное крошечное окно: свой HTML без модулей приложения, перерисовка только когда список правда изменился.
+// Данные считает окно Liser (у него в памяти все заметки) и присылает сюда; сам виджет ничего не читает с диска.
+let widget = null;
+let themeState = { dark: false, wall: false };
+let widgetItems = null;          // последний список, уже отправленный виджету (JSON)
+const WIDGET_W = 304;
+
+const widgetSettings = () => (settings.widget ||= { open: false, onTop: false, bounds: null });
+// Горячая клавиша вызывает виджет откуда угодно, даже когда Liser свёрнут в трей
+const HOTKEYS = ['CommandOrControl+Alt+L', 'CommandOrControl+Alt+Space', 'Alt+Q'];
+const hotkey = () => (settings.widgetHotkey === 'off' ? null : HOTKEYS.includes(settings.widgetHotkey) ? settings.widgetHotkey : HOTKEYS[0]);
+const hotkeyLabel = (k) => (k ? k.replace('CommandOrControl', 'Ctrl') : '');
+function widgetLook() {
+  const w = widgetSettings();
+  return {
+    dark: themeState.dark, accent: settings.accent || 'blue', style: settings.style || 'classic', lang: lang(),
+    onTop: !!w.onTop, collapsed: !!w.collapsed, title: tr('widgetTitle'), hotkey: hotkeyLabel(hotkey()),
+  };
+}
+
+function widgetBounds() {
+  const b = widgetSettings().bounds;
+  if (b && validBounds({ ...b, width: WIDGET_W, height: b.height || 320 })) return { x: b.x, y: b.y, height: b.height || 320 };
+  const area = screen.getPrimaryDisplay().workArea;
+  return { x: area.x + area.width - WIDGET_W - 24, y: area.y + 80, height: 320 };
+}
+
+function openWidget(focus) {
+  if (widget && !widget.isDestroyed()) { if (focus) focusWidget(); else widget.showInactive(); return; }
+  const w = widgetSettings();
+  const b = widgetBounds();
+  widget = new BrowserWindow({
+    x: b.x, y: b.y, width: WIDGET_W, height: b.height,
+    frame: false, transparent: true, backgroundColor: '#00000000', hasShadow: false, thickFrame: false,
+    resizable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    skipTaskbar: true, alwaysOnTop: !!w.onTop, show: false, title: tr('widget'), icon: ICON,
+    webPreferences: {
+      preload: path.join(__dirname, 'widget-preload.js'), sandbox: true, contextIsolation: true, nodeIntegration: false,
+      spellcheck: false, backgroundThrottling: true, devTools: !app.isPackaged,
+    },
+  });
+  widget.setMenu(null);
+  widget.loadURL('liser://app/widget.html');
+  widget.once('ready-to-show', () => { if (focus) focusWidget(); else widget?.showInactive(); });
+  widget.webContents.on('will-navigate', (e) => e.preventDefault());
+  widget.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const save = () => {
+    if (!widget || widget.isDestroyed()) return;
+    const r = widget.getBounds();
+    widgetSettings().bounds = { x: r.x, y: r.y, height: r.height };
+    saveSettings();
+  };
+  widget.on('moved', save);
+  widget.on('show', buildTrayMenu);
+  widget.on('hide', buildTrayMenu);
+  widget.on('closed', () => {
+    widget = null;
+    widgetItems = null;
+    if (!quitting) { widgetSettings().open = false; saveSettings(); }
+    win?.webContents.send('widget-state', false);
+    buildTrayMenu();
+  });
+  w.open = true;
+  saveSettings();
+  win?.webContents.send('widget-state', true);
+  buildTrayMenu();
+}
+
+// Показать поверх всего и сразу дать писать задачу
+function focusWidget() {
+  if (!widget || widget.isDestroyed()) return;
+  widget.show();
+  widget.moveTop();
+  widget.focus();
+  widget.webContents.send('focus');
+}
+
+// Нажатие клавиши: нет виджета — открыть; виден и в фокусе — спрятать; иначе — достать наверх
+function summonWidget() {
+  if (!widget || widget.isDestroyed()) return openWidget(true);
+  if (widget.isVisible() && widget.isFocused()) widget.hide();
+  else focusWidget();
+}
+
+let hotkeyOk = true;
+function registerHotkey() {
+  globalShortcut.unregisterAll();
+  const k = hotkey();
+  hotkeyOk = true;
+  if (k) { try { hotkeyOk = globalShortcut.register(k, summonWidget); } catch { hotkeyOk = false; } }
+  buildTrayMenu();
+  if (widget && !widget.isDestroyed()) widget.webContents.send('look', widgetLook());
+  return hotkeyOk;
+}
+
+function toggleWidget(force) {
+  const on = force ?? !(widget && !widget.isDestroyed() && widget.isVisible());
+  if (on) openWidget(); else widget?.close();
+  return on;
+}
+
+function sendWidgetItems(data) {
+  const json = JSON.stringify(data);
+  if (json === widgetItems || !widget || widget.isDestroyed()) return;
+  widgetItems = json;
+  widget.webContents.send('items', data);
+}
+
+function registerWidgetIpc() {
+  const fromWidget = (e) => widget && !widget.isDestroyed() && e.sender === widget.webContents;
+  ipcMain.handle('widget:toggle', (_e, force) => toggleWidget(force));
+  ipcMain.on('widget:data', (e, data) => { if (win && e.sender === win.webContents) sendWidgetItems(data); });
+  ipcMain.on('widget:ready', (e) => {
+    if (!fromWidget(e)) return;
+    widgetItems = null;
+    widget.webContents.send('look', widgetLook());
+    win?.webContents.send('widget-state', true); // окно Liser пришлёт свежий список
+  });
+  ipcMain.on('widget:check', (e, { pageId, blockId, checked }) => {
+    if (fromWidget(e)) win?.webContents.send('widget-check', { pageId: String(pageId), blockId: String(blockId), checked: !!checked });
+  });
+  ipcMain.on('widget:add', (e, text) => {
+    const v = String(text || '').trim().slice(0, 500);
+    if (fromWidget(e) && v) win?.webContents.send('widget-add', v);
+  });
+  ipcMain.on('widget:open', (e, { pageId, blockId }) => {
+    if (!fromWidget(e)) return;
+    showWindow();
+    win?.webContents.send('navigate', { pageId: String(pageId), blockId: blockId ? String(blockId) : undefined });
+  });
+  ipcMain.on('widget:height', (e, h) => {
+    if (!fromWidget(e)) return;
+    const height = Math.round(Math.min(Math.max(+h || 0, 56), 640));
+    const r = widget.getBounds();
+    if (r.height !== height) widget.setBounds({ x: r.x, y: r.y, width: WIDGET_W, height });
+  });
+  ipcMain.on('widget:pin', (e) => {
+    if (!fromWidget(e)) return;
+    const w = widgetSettings();
+    w.onTop = !w.onTop;
+    widget.setAlwaysOnTop(w.onTop);
+    saveSettings();
+    widget.webContents.send('look', widgetLook());
+  });
+  ipcMain.on('widget:close', (e) => { if (fromWidget(e)) widget.close(); });
+  ipcMain.on('widget:hide', (e) => { if (fromWidget(e)) widget.hide(); });
+  ipcMain.on('widget:collapse', (e, on) => {
+    if (!fromWidget(e)) return;
+    widgetSettings().collapsed = !!on;
+    saveSettings();
+  });
+  // Смена клавиши из настроек: отвечаем, удалось ли её занять (её может держать другая программа)
+  ipcMain.handle('widget:hotkey', (_e, key) => {
+    settings.widgetHotkey = key === 'off' || HOTKEYS.includes(key) ? key : HOTKEYS[0];
+    saveSettings();
+    return { ok: registerHotkey(), keys: HOTKEYS.map(hotkeyLabel), current: settings.widgetHotkey || HOTKEYS[0] };
+  });
+  ipcMain.handle('widget:hotkeys', () => ({ ok: hotkeyOk, keys: HOTKEYS, labels: HOTKEYS.map(hotkeyLabel), current: hotkey() || 'off' }));
+}
+
 function openExternal(url) {
   if (/^(https?:|mailto:)/i.test(url)) shell.openExternal(url);
 }
@@ -328,6 +544,7 @@ function buildTrayMenu() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: tr('open'), click: showWindow },
     { label: tr('newPage'), click: () => { showWindow(); win.webContents.send('new-page'); } },
+    { label: tr('widget'), type: 'checkbox', checked: !!(widget && !widget.isDestroyed() && widget.isVisible()), click: () => toggleWidget(), ...(hotkey() && { accelerator: hotkey(), registerAccelerator: false }) },
     { type: 'separator' },
     { label: tr('quit'), click: () => { quitting = true; app.quit(); } },
   ]));
@@ -418,9 +635,18 @@ async function saveAssetBuffer(buf, ext) {
 }
 
 function registerIpc() {
-  ipcMain.handle('data:load', () => {
+  ipcMain.handle('data:load', async () => {
     rendererReady = true;
-    return { index, settings, dataDir: DATA, version: app.getVersion(), packaged: app.isPackaged, systemLang };
+    // Последнюю открытую страницу отдаём сразу здесь: отдельный запрос попадал бы на момент показа окна и ждал ~0,1 с
+    let lastPage = null;
+    if (prefetched) {
+      const { id, text } = prefetched;
+      prefetched = null;
+      const file = pageFile(id);
+      const body = latest.has(file) ? latest.get(file) : await text;
+      if (body) lastPage = { id, text: body };
+    }
+    return { index, settings, dataDir: DATA, version: app.getVersion(), packaged: app.isPackaged, systemLang, lastPage };
   });
 
   ipcMain.handle('index:save', (_e, data) => {
@@ -428,11 +654,12 @@ function registerIpc() {
     return writeAtomic(INDEX_FILE, JSON.stringify(data));
   });
 
+  // Страница уходит в окно строкой: главный процесс её не разбирает, окно разбирает один раз (так быстрее, чем пересылать объект)
   ipcMain.handle('page:load', async (_e, id) => {
     if (!ID_RE.test(id)) return null;
     const file = pageFile(id);
-    if (latest.has(file)) return JSON.parse(latest.get(file));
-    try { return JSON.parse(await fsp.readFile(file, 'utf8')); } catch { return null; }
+    if (latest.has(file)) return latest.get(file);
+    try { return await fsp.readFile(file, 'utf8'); } catch { return null; }
   });
 
   ipcMain.handle('page:save', (_e, id, data) => savePageData(id, data, false));
@@ -454,7 +681,7 @@ function registerIpc() {
         return {
           id,
           blocks: (page.blocks || []).map((b) => ({
-            id: b.id, type: b.type, html: b.html, checked: b.checked, remind: b.remind, caption: b.caption, rows: b.rows,
+            id: b.id, type: b.type, html: b.html, checked: b.checked, remind: b.remind, caption: b.caption, rows: b.rows, page: b.page,
           })),
         };
       } catch { return null; }
@@ -496,15 +723,19 @@ function registerIpc() {
       app.setLoginItemSettings({ openAtLogin: !!settings.autostart, args: ['--hidden'] });
     }
     if (langChanged) buildTrayMenu();
+    if (['style', 'lang', 'accent'].some((k) => k in patch) && widget && !widget.isDestroyed()) widget.webContents.send('look', widgetLook());
     if (patch.autoBackup) autoBackup();
     return saveSettings();
   });
 
-  ipcMain.handle('win:theme', (_e, { dark, zoom }) => {
+  ipcMain.handle('win:theme', (_e, { dark, zoom, wall }) => {
+    themeState = { dark: !!dark, wall: !!wall };
+    if (widget && !widget.isDestroyed()) widget.webContents.send('look', widgetLook());
     if (!win) return;
     nativeTheme.themeSource = settings.theme === 'system' ? 'system' : settings.theme;
     win.setBackgroundColor(dark ? '#191919' : '#ffffff');
-    try { win.setTitleBarOverlay(overlay(dark, zoom)); } catch {}
+    // Поверх обоев кнопки окна — на прозрачном фоне, чтобы не было сплошной плашки
+    try { win.setTitleBarOverlay({ ...overlay(dark, zoom), ...(wall && { color: '#00000000' }) }); } catch {}
   });
 
   ipcMain.handle('file:save', async (_e, { name, content }) => {
@@ -600,6 +831,8 @@ function registerIpc() {
 
   ipcMain.handle('open:external', (_e, url) => openExternal(String(url)));
   ipcMain.handle('open:datadir', () => shell.openPath(DATA));
+  ipcMain.handle('update:check', () => checkUpdate());
+  registerWidgetIpc();
 }
 
 /* ───────────── Запуск ───────────── */
@@ -608,7 +841,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.setAppUserModelId(app.isPackaged ? APP_ID : process.execPath);
-  if (SELFTEST) app.disableHardwareAcceleration();
+  if (SELFTEST && !process.env.LISER_GPU) app.disableHardwareAcceleration();
   app.on('second-instance', showWindow);
 
   app.whenReady().then(() => {
@@ -616,6 +849,8 @@ if (!app.requestSingleInstanceLock()) {
     systemLang = detectSystemLang();
     Menu.setApplicationMenu(null);
 
+    // Замер запуска (только из исходников, LISER_PROFILE): метки времени из окна, затем выход
+    if (DEV && !SELFTEST) DEV.profileStartup(() => win, () => { quitting = true; app.quit(); });
     protocol.handle('liser', async (req) => {
       try {
         const u = new URL(req.url);
@@ -625,6 +860,8 @@ if (!app.requestSingleInstanceLock()) {
         if (u.host === 'asset') {
           file = path.join(ASSETS, path.basename(rel));
           headers['cache-control'] = 'max-age=31536000, immutable';
+          // Окно приложения (liser://app) читает пиксели картинок — для распознавания текста и рисования поверх
+          headers['access-control-allow-origin'] = 'liser://app';
         } else if (u.host === 'app') {
           file = path.normalize(path.join(RENDERER, rel === '/' ? 'index.html' : rel));
           if (!file.startsWith(RENDERER)) return new Response('Forbidden', { status: 403 });
@@ -640,15 +877,22 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     registerIpc();
+    if (!SELFTEST || process.env.LISER_HOTKEYTEST) registerHotkey();
     if (!SELFTEST) createTray();
+    const lr = settings.lastRoute;
+    if (lr?.type === 'page' && ID_RE.test(String(lr.id))) prefetched = { id: lr.id, text: fsp.readFile(pageFile(lr.id), 'utf8').catch(() => null) };
     createWindow();
+    if (settings.widget?.open && !SELFTEST) win.webContents.once('did-finish-load', () => setTimeout(openWidget, 600));
     setInterval(reminderTick, 15000);
     setTimeout(reminderTick, 4000);
     setTimeout(autoBackup, 20000);
+    setTimeout(autoCheckUpdate, 30000);
+    setInterval(autoCheckUpdate, 24 * 3600 * 1000);
     setInterval(autoBackup, 3 * 3600 * 1000);
   });
 
   app.on('window-all-closed', () => { quitting = true; app.quit(); });
+  app.on('will-quit', () => globalShortcut.unregisterAll());
 
   let drained = false;
   app.on('before-quit', (e) => {

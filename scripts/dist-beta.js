@@ -1,6 +1,6 @@
 // Бета-сборка: npm run dist:beta [-- номер], например npm run dist:beta -- 2 → 1.3.0-beta.2
 // Ставится рядом с обычным Liser как отдельное приложение «Liser Beta»: своё имя, ID и папка данных
-// (%APPDATA%\Liser Beta), поэтому основные заметки не затрагивает. Установщик кладётся в папку beta/.
+// (%APPDATA%\Liser Beta), поэтому основные заметки не затрагивает. Установщик кладётся в папку beta/<версия>.
 const path = require('path');
 const { build } = require('electron-builder');
 const pkg = require('../package.json');
@@ -18,7 +18,7 @@ build({
     appId: 'com.liser.beta',
     productName: name,
     extraMetadata: { name: 'liser-beta', productName: name, version },
-    directories: { ...pkg.build.directories, output: 'beta' },
+    directories: { ...pkg.build.directories, output: path.join('beta', version) },
     win: { ...pkg.build.win, artifactName: 'Liser-Beta-Setup-${version}.${ext}' },
     nsis: { ...pkg.build.nsis, shortcutName: name, uninstallDisplayName: name },
   },

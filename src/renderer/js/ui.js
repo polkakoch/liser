@@ -24,6 +24,14 @@ document.addEventListener('keydown', (e) => {
 
 addEventListener('resize', () => stack.forEach((p) => p.place()));
 
+// Плавное исчезновение: элемент уже вне стека, клики проходят сквозь него
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+function fadeOut(el) {
+  if (reduceMotion.matches || !el.isConnected) { el.remove(); return; }
+  el.classList.add('leaving');
+  setTimeout(() => el.remove(), 140);
+}
+
 export function closePopovers() {
   stack.slice().reverse().forEach((p) => p.close());
 }
@@ -63,7 +71,7 @@ export function popover(anchor, content, opts = {}) {
     const i = stack.indexOf(entry);
     if (i < 0) return;
     stack.splice(i, 1);
-    el.remove();
+    fadeOut(el);
     opts.onClose?.();
   };
   stack.push(entry);
@@ -148,7 +156,7 @@ export function modal(content, opts = {}) {
     const i = stack.indexOf(entry);
     if (i < 0) return;
     stack.splice(i, 1);
-    back.remove();
+    fadeOut(back);
     opts.onClose?.();
   };
   entry.place = () => {};

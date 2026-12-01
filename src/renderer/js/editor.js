@@ -7,7 +7,7 @@ import { menu, popover, datePicker, emojiPicker, popoverOpen, toast } from './ui
 import { createDrawing } from './draw.js';
 import { linkHtml, pagePicker, pageChoices, choiceList, hoverCard, hideCard } from './links.js';
 import { createTable, newTable, normRows, tableText, tableMarkdown, parseGrid, parseMdTable } from './table.js';
-import { LANGS, normLang, detectLang, looksLikeCode, highlightCode, clearCode, clearAllCode, codeText } from './codehl.js';
+import { LANGS, normLang, detectLang, looksLikeCode, highlightCode, clearCode, clearAllCode, codeText, BIG_CODE } from './codehl.js';
 
 const api = store.api;
 const TEXT = new Set(['p', 'h1', 'h2', 'h3', 'todo', 'bullet', 'num', 'toggle', 'quote', 'callout', 'code']);
@@ -35,7 +35,7 @@ export const BLOCKS = [
   { type: 'image', icon: 'image', kw: 'image picture photo картинка изображение фото תמונה' },
   { type: 'draw', icon: 'pen', kw: 'draw drawing canvas sketch рисунок холст рисовать ציור קנבס' },
   { type: 'remind', icon: 'bell', kw: 'remind reminder date due alarm напоминание дата срок будильник תזכורת תאריך' },
-  { type: 'page', icon: 'page', kw: 'page subpage страница вложенная דף' },
+  { type: 'page', icon: 'page', kw: 'page subpage страница вложенная דף פנימי משנה' },
 ];
 
 const TURN_KEYS = {
@@ -342,13 +342,15 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       h('button', { class: 'cover-btn', onclick: (e) => pickCover(e.currentTarget) }, t('ed.changeCover')),
       h('button', { class: 'cover-btn', onclick: () => setCover(null) }, t('ed.removeCover'))));
   const backEl = h('section', { class: 'backlinks', hidden: true });
-  const pageEl = h('div', { class: 'page' }, h('div', { class: 'page-head' }, iconEl, ctlEl), titleEl, blocksEl, backEl, handle, dropLine);
+  const starterEl = h('div', { class: 'starter', hidden: true });
+  const pageEl = h('div', { class: 'page' }, h('div', { class: 'page-head' }, iconEl, ctlEl), titleEl, blocksEl, starterEl, backEl, handle, dropLine);
   const band = h('div', { class: 'band', hidden: true });
   const fmtBar = h('div', { class: 'fmt-bar', hidden: true });
   const slashEl = h('div', { class: 'pop slash', hidden: true });
   const wikiEl = h('div', { class: 'pop slash pl-pop', hidden: true });
   const layer = document.getElementById('layer');
-  layer.append(band, fmtBar, slashEl, wikiEl);
+  const sugEl = h('div', { class: 'pop suggest', hidden: true, role: 'listbox' });
+  layer.append(band, fmtBar, slashEl, wikiEl, sugEl);
 
   const isText = (b) => TEXT.has(b.type);
   const indexOf = (id) => blocks.findIndex((b) => b.id === id);
@@ -431,7 +433,28 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     return detected && LANGS[detected] ? t('code.autoDetected', { lang: LANGS[detected].name }) : t('code.auto');
   }
 
-  function scheduleHL(id) {
+  // Большой блок кода при наборе подсвечиваем заново, только когда печать приостановилась: пересчёт и перерисовка
+  // тысяч подсвеченных кусочков на каждую букву тормозили бы ввод. Пока печатают, старая подсветка едет вместе с текстом.
+  const hlTimers = new Map();
+  // Большие блоки подсвечены только около видимой части — при прокрутке досвечиваем (не чаще ~8 раз в секунду)
+  const bigCode = new Set();
+  let hlScroll = 0;
+  function rehighlightVisible() {
+    hlScroll = 0;
+    for (const id of bigCode) {
+      const el = els.get(id);
+      if (!el || !el.isConnected) { bigCode.delete(id); continue; }
+      const r = el.getBoundingClientRect();
+      if (r.bottom > -200 && r.top < innerHeight + 200) scheduleHL(id);
+    }
+  }
+  function scheduleHL(id, typing) {
+    clearTimeout(hlTimers.get(id));
+    hlTimers.delete(id);
+    if (typing && (byId.get(id)?.html?.length || 0) > BIG_CODE) {
+      hlTimers.set(id, setTimeout(() => { hlTimers.delete(id); scheduleHL(id); }, 350));
+      return;
+    }
     hlQueue.add(id);
     if (!hlFrame) hlFrame = requestAnimationFrame(runHL);
   }
@@ -450,6 +473,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
         lang = tx._det.lang;
       }
       highlightCode(tx, lang);
+      if ((b.html?.length || 0) > BIG_CODE) bigCode.add(id); else bigCode.delete(id);
       const btn = els.get(id)?.querySelector('.code-lang');
       if (btn) btn.textContent = langLabel(b, lang);
     }
@@ -556,7 +580,8 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     } else if (b.type === 'image') {
       const fig = h('figure', { class: 'img' },
         h('img', { src: api.assetUrl(b.src), draggable: 'false', loading: 'lazy', decoding: 'async', alt: b.caption || '' }),
-        h('div', { class: 'img-resize', title: t('ed.resize') }));
+        h('div', { class: 'img-resize', title: t('ed.resize') }),
+        ctx.ocr && h('button', { class: 'img-ocr', contenteditable: 'false', title: t('ocr.extractHint'), html: icon('text', 14) + `<span>${escapeHtml(t('ocr.extract'))}</span>`, onclick: (e) => { e.stopPropagation(); ocrOf(b); } }));
       if (b.w) fig.style.width = b.w + 'px';
       const cap = h('div', { class: 'caption', contenteditable: 'plaintext-only', spellcheck: 'false', 'data-ph': t('ed.caption') }, b.caption || '');
       syncDir(cap);
@@ -599,6 +624,31 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       } else counts.length = Math.min(counts.length, d);
       if (b.type === 'toggle') el.classList.toggle('no-kids', !(blocks[i + 1] && depth(blocks[i + 1]) > d));
     }
+    updateStarter();
+  }
+
+  /* ── Быстрый старт на пустой странице: заготовки вместо белого листа ── */
+
+  const STARTERS = [
+    ['todo', 'start.todo', () => [{ type: 'h2', html: escapeHtml(t('start.today')) }, { type: 'todo', html: '' }, { type: 'todo', html: '' }, { type: 'todo', html: '' }]],
+    ['text', 'start.notes', () => [{ type: 'h2', html: escapeHtml(t('start.main')) }, { type: 'bullet', html: '' }, { type: 'h2', html: escapeHtml(t('start.next')) }, { type: 'todo', html: '' }]],
+    ['vocab', 'start.vocab', () => [newTable('vocab'), { type: 'p', html: '' }]],
+  ];
+  function updateStarter() {
+    const empty = blocks.length === 1 && blocks[0].type === 'p' && isEmpty(blocks[0]) && !blocks[0].indent;
+    if (starterEl.hidden !== empty) return;
+    starterEl.hidden = !empty;
+    if (empty && !starterEl.firstChild) {
+      starterEl.append(h('span', { class: 'starter-label' }, t('start.title')),
+        ...STARTERS.map(([ic, key, make]) => h('button', { class: 'starter-btn', html: icon(ic, 15) + `<span>${escapeHtml(t(key))}</span>`, onclick: () => {
+          const list = make().map((b) => ({ ...b, id: uid() }));
+          place(list, blocks[0]);
+          if (list[0].type === 'table') { els.get(list[0].id)?.querySelector('.tbl')?.focusFirstEmpty(); return; }
+          const first = list.find((b) => isText(b) && !b.html) || list.find(isText);
+          if (first) focusBlock(first);
+        } })),
+        ctx.importHere && h('button', { class: 'starter-btn', html: icon('upload', 15) + `<span>${escapeHtml(t('start.import'))}</span>`, onclick: (e) => ctx.importHere(e.currentTarget) }));
+    }
   }
 
   function setIndentRaw(b, d) {
@@ -637,6 +687,9 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       byId.set(b.id, b);
       const el = buildBlock(b);
       els.set(b.id, el);
+      // Новый блок мягко проявляется (класс снимаем, чтобы анимация не повторялась при перестройке)
+      el.classList.add('enter');
+      el.addEventListener('animationend', () => el.classList.remove('enter'), { once: true });
       blocksEl.insertBefore(el, ref);
     }
     relayout();
@@ -747,6 +800,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
   function pre() { if (hist.timer) record(); }
   function changed(typing) {
     store.touch(pageId, page);
+    updateStarter();
     if (hasToc) scheduleToc();
     if (typing) { clearTimeout(hist.timer); hist.timer = setTimeout(record, 700); } else record();
   }
@@ -969,6 +1023,11 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     return out;
   }
 
+  // Текст с картинки: панель сбоку, вставка результата — сразу под этой картинкой
+  function ocrOf(b) {
+    ctx.ocr?.({ url: api.assetUrl(b.src), insert: (list) => { if (byId.has(b.id)) place(list, b); } });
+  }
+
   function drawOver(b) {
     const img = els.get(b.id).querySelector('img');
     const w = img.clientWidth || 640, hh = img.clientHeight || 400;
@@ -1167,6 +1226,67 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     wikiEl.style.top = (r.bottom + hh + 12 > innerHeight ? Math.max(8, r.top - hh - 6) : r.bottom + 6) + 'px';
   }
 
+  /* ── Подсказки слов из других заметок: набираете начало — Liser предлагает слово целиком (Tab) ── */
+
+  const sug = { open: false, items: [], i: 0, blockId: null, prefix: '' };
+  const WORD_TAIL = /\p{L}[\p{L}\p{M}'’-]*$/u;
+  function closeSug() {
+    if (!sug.open) return;
+    sug.open = false;
+    sugEl.hidden = true;
+  }
+  function drawSug() {
+    sugEl.replaceChildren(...sug.items.map((w, k) => h('button', {
+      class: 'sug-item' + (k === sug.i ? ' on' : ''), role: 'option',
+      onmousedown: (ev) => { ev.preventDefault(); acceptSug(k); },
+    }, h('b', null, w.slice(0, sug.prefix.length)), w.slice(sug.prefix.length))),
+    h('div', { class: 'sug-hint' }, h('kbd', null, 'Tab'), ' ', t('sug.hint')));
+  }
+  function updateSug(b, tx, e) {
+    if (store.settings.wordHints === false || b.type === 'code' || e.inputType !== 'insertText' || wiki.open || slash.open) return closeSug();
+    const off = caretOffset(tx);
+    const text = tx.textContent;
+    if (/[\p{L}\p{M}]/u.test(text[off] || '')) return closeSug(); // каретка посреди слова
+    const m = WORD_TAIL.exec(text.slice(0, off));
+    if (!m || m[0].length < 2) return closeSug();
+    const items = store.suggestWords(m[0], pageId, 5);
+    if (!items.length) return closeSug();
+    Object.assign(sug, { open: true, items, i: 0, blockId: b.id, prefix: m[0] });
+    drawSug();
+    const r = caretRect() || tx.getBoundingClientRect();
+    sugEl.hidden = false;
+    const w = sugEl.offsetWidth, hh = sugEl.offsetHeight;
+    sugEl.style.left = clamp(isRtlDoc() ? r.right - w : r.left - 10, 8, innerWidth - w - 8) + 'px';
+    sugEl.style.top = (r.bottom + hh + 12 > innerHeight ? Math.max(8, r.top - hh - 6) : r.bottom + 6) + 'px';
+  }
+  function acceptSug(k = sug.i) {
+    const tx = textOf(sug.blockId);
+    const word = sug.items[k];
+    const prefix = sug.prefix;
+    closeSug();
+    if (!tx || !word) return;
+    const off = caretOffset(tx);
+    if (tx.textContent.slice(off - prefix.length, off) !== prefix) return;
+    tx.focus({ preventScroll: true });
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(rangeAt(tx, off - prefix.length, off));
+    pre();
+    document.execCommand('insertText', false, word + ' ');
+  }
+  function sugKey(e) {
+    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey) { e.preventDefault(); acceptSug(); return true; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      sug.i = (sug.i + (e.key === 'ArrowDown' ? 1 : -1) + sug.items.length) % sug.items.length;
+      drawSug();
+      return true;
+    }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSug(); return true; }
+    if (e.key.length > 1 && e.key !== 'Shift') closeSug();
+    return false;
+  }
+
   const WIKI_DONE = /\[\[([^[\]\n]{1,80})\]\]$/;
 
   function finishWiki(blockId) {
@@ -1329,7 +1449,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     const b = tx && blockOf(tx);
     if (!b) return;
     syncText(tx, b);
-    if (b.type !== 'code') syncDir(tx); else scheduleHL(b.id);
+    if (b.type !== 'code') syncDir(tx); else scheduleHL(b.id, true);
     if (b.type === 'p' && tx.textContent === '---') {
       pre();
       b.html = '';
@@ -1345,6 +1465,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     }
     if (updateWiki(b, tx) === true) { changed(true); return; }
     updateSlash(b, tx);
+    updateSug(b, tx, e);
     changed(true);
   }, { signal });
 
@@ -1454,6 +1575,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     if (!b) return;
     if (slash.open && slashKey(e)) return;
     if (wiki.open && wikiKey(e)) return;
+    if (sug.open && sugKey(e)) return;
     const mod = e.ctrlKey || e.metaKey;
     if (e.key.length > 1 || mod) pre();
     const i = blocks.indexOf(b);
@@ -1624,10 +1746,17 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
   blocksEl.addEventListener('mouseover', (e) => {
     const a = e.target.closest?.('a[data-page]');
     if (a) hoverCard(a);
+    const ext = e.target.closest?.('.text a[href]:not([data-page])');
+    if (ext) showLinkCard(ext);
   }, { signal });
   blocksEl.addEventListener('mouseout', (e) => {
     const a = e.target.closest?.('a[data-page]');
     if (a && !a.contains(e.relatedTarget)) hideCard();
+    const ext = e.target.closest?.('a[href]:not([data-page])');
+    if (ext && !ext.contains(e.relatedTarget) && !linkCard?.contains(e.relatedTarget)) {
+      clearTimeout(linkTimer);
+      if (linkCard) linkTimer = setTimeout(hideLinkCard, 250); else hideLinkCard();
+    }
   }, { signal });
 
   /* ── Изменение размера картинки ── */
@@ -1701,7 +1830,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     else if (el.dataset.id !== hoverId || !handle.classList.contains('show')) placeHandle(el);
   }, { signal });
   scrollEl.addEventListener('mouseleave', () => { if (!dragging) placeHandle(null); }, { signal });
-  scrollEl.addEventListener('scroll', () => { placeHandle(null); closeSlash(); closeWiki(); hideCard(); fmtBar.hidden = true; }, { signal, passive: true });
+  scrollEl.addEventListener('scroll', () => { placeHandle(null); closeSlash(); closeWiki(); hideCard(); hideLinkCard(); fmtBar.hidden = true; }, { signal, passive: true });
 
   plusBtn.addEventListener('click', () => {
     const b = byId.get(hoverId);
@@ -1745,6 +1874,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       items.push({ icon: 'bell', label: b.remind ? t('ed.editRemind') : t('ed.remind'), onClick: () => pickRemind(b) });
     }
     if (b.type === 'image') items.push({ icon: 'pen', label: t('ed.drawOver'), onClick: () => drawOver(b) });
+    if (b.type === 'image' && ctx.ocr) items.push({ icon: 'text', label: t('ocr.extract'), onClick: () => ocrOf(b) });
     items.push({ icon: 'copy', label: t('ed.duplicate'), hint: 'Ctrl+D', onClick: () => duplicate(ids) });
     items.push({ sep: true });
     items.push({ icon: 'trash', label: t('ed.delete'), hint: 'Del', danger: true, onClick: () => { pre(); removeBlocks(withKids(ids)); changed(); } });
@@ -1908,27 +2038,116 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     s.addRange(savedRange);
     return true;
   }
+  // Ссылка на выделенный текст: адрес сайта, почта — или одна из своих страниц (поиск прямо в этом же поле)
+  const looksLikeUrl = (v) => /^(https?:\/\/|mailto:|www\.)/i.test(v) || /^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]\S*)?$/.test(v) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  const normUrl = (v) => (/^[a-z][a-z0-9+.-]*:/i.test(v) ? v : (/^[^\s@/]+@/.test(v) ? 'mailto:' : 'https://') + v);
   function askLink() {
     const s = getSelection();
     if (s.isCollapsed || !s.rangeCount) return;
     savedRange = s.getRangeAt(0).cloneRange();
     const anc = savedRange.commonAncestorContainer;
-    const existing = (anc.nodeType === 1 ? anc : anc.parentElement).closest('a')?.getAttribute('href') || '';
-    const input = h('input', { class: 'input', type: 'text', placeholder: 'https://…', value: existing, dir: 'ltr' });
-    const pop = popover(savedRange.getBoundingClientRect(), h('div', { class: 'link-box' }, input));
-    input.focus();
-    input.select();
-    input.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      let url = input.value.trim();
+    const tx = (anc.nodeType === 1 ? anc : anc.parentElement)?.closest('.text');
+    if (!tx || tx.tagName === 'PRE') return;
+    const existing = (anc.nodeType === 1 ? anc : anc.parentElement).closest('a:not([data-page])')?.getAttribute('href') || '';
+    fmtBar.hidden = true;
+    let pop;
+    const input = h('input', { class: 'input lk-input', type: 'text', placeholder: t('link.urlPh'), value: existing, dir: 'ltr', spellcheck: 'false' });
+    const hint = h('div', { class: 'lk-hint' });
+    const list = h('div', { class: 'pl-list' });
+    const applyUrl = () => {
+      const v = input.value.trim();
       pop.close();
       if (!restoreRange()) return;
-      if (!url) return exec('unlink');
-      if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = (url.includes('@') && !url.includes('/') ? 'mailto:' : 'https://') + url;
+      pre();
+      if (!v) { exec('unlink'); return; }
+      const url = normUrl(v);
       if (!/^(https?:|mailto:)/i.test(url)) return;
       exec('createLink', url);
+      // Курсор — сразу за ссылкой, чтобы дальше печатался обычный текст
+      getSelection().collapseToEnd();
+    };
+    const linkPage = (it) => {
+      pop.close();
+      if (!restoreRange()) return;
+      pre();
+      insertLink(tx, savedRange, targetOf(it), savedRange.toString());
+    };
+    const pages = choiceList(list, (q) => (looksLikeUrl(q.trim()) ? [] : pageChoices(q, pageId)), linkPage);
+    const update = () => {
+      const v = input.value.trim();
+      const url = looksLikeUrl(v);
+      hint.textContent = !v ? t('link.hint') : url ? t('link.willOpen', { url: normUrl(v) }) : '';
+      hint.hidden = !hint.textContent;
+      list.hidden = url || !v;
+      if (!list.hidden) pages.update(v);
+      pop?.place();
+    };
+    const box = h('div', { class: 'link-box' },
+      h('div', { class: 'lk-row' }, h('span', { class: 'lk-ico', html: icon('link', 16) }), input,
+        h('button', { class: 'btn btn-primary lk-ok', onclick: applyUrl }, t('link.apply'))),
+      hint, list,
+      existing && h('button', { class: 'menu-item', onclick: () => { input.value = ''; applyUrl(); } },
+        h('span', { class: 'mi-ico', html: icon('x') }), h('span', { class: 'mi-label' }, t('link.remove'))));
+    const rect = savedRange.getBoundingClientRect();
+    pop = popover(rect.width || rect.height ? rect : tx.getBoundingClientRect(), box);
+    update();
+    input.focus();
+    input.select();
+    input.addEventListener('input', update);
+    input.addEventListener('keydown', (e) => {
+      if (!list.hidden && pages.key(e)) return;
+      if (e.key === 'Enter') { e.preventDefault(); applyUrl(); }
     });
+  }
+
+  /* ── Карточка внешней ссылки при наведении: открыть, изменить, скопировать, убрать ── */
+
+  let linkCard = null, linkTimer = 0, linkFor = null;
+  function hideLinkCard() {
+    clearTimeout(linkTimer);
+    linkCard?.remove();
+    linkCard = null;
+    linkFor = null;
+  }
+  function showLinkCard(a) {
+    if (linkFor === a) { clearTimeout(linkTimer); return; }
+    hideLinkCard();
+    linkFor = a;
+    linkTimer = setTimeout(() => {
+      if (!a.isConnected || linkFor !== a) return;
+      const href = a.getAttribute('href') || '';
+      let host = href;
+      try { const u = new URL(href); host = u.protocol === 'mailto:' ? u.pathname : u.host.replace(/^www\./, ''); } catch { /* показываем как есть */ }
+      const act = (ic, label, fn) => h('button', { class: 'lc-btn', title: label, html: icon(ic, 15), onclick: (e) => { e.preventDefault(); hideLinkCard(); fn(); } });
+      linkCard = h('div', { class: 'pop link-card' },
+        h('button', { class: 'lc-main', onclick: () => { hideLinkCard(); api.openExternal(href); } },
+          h('span', { class: 'lc-ico', html: icon(href.startsWith('mailto:') ? 'text' : 'external', 15) }),
+          h('span', { class: 'lc-text' }, h('span', { class: 'lc-host' }, host), h('span', { class: 'lc-url' }, href))),
+        act('pen', t('link.edit'), () => {
+          const r = document.createRange();
+          r.selectNodeContents(a);
+          const s = getSelection();
+          s.removeAllRanges();
+          s.addRange(r);
+          askLink();
+        }),
+        act('copy', t('link.copy'), async () => { try { await navigator.clipboard.writeText(href); toast(t('link.copied'), { icon: 'check' }); } catch {} }),
+        act('x', t('link.remove'), () => {
+          const tx = a.closest('.text');
+          const b = tx && blockOf(tx);
+          pre();
+          a.replaceWith(...a.childNodes);
+          tx?.normalize();
+          if (b) { syncText(tx, b); changed(); }
+        }));
+      linkCard.addEventListener('mouseenter', () => clearTimeout(linkTimer));
+      linkCard.addEventListener('mouseleave', () => { linkTimer = setTimeout(hideLinkCard, 250); });
+      layer.append(linkCard);
+      const r = a.getBoundingClientRect();
+      const w = linkCard.offsetWidth, hh = linkCard.offsetHeight;
+      linkCard.style.left = clamp(r.left, 8, innerWidth - w - 8) + 'px';
+      linkCard.style.top = (r.bottom + hh + 10 > innerHeight ? r.top - hh - 6 : r.bottom + 6) + 'px';
+    }, 380);
   }
   function askColor(anchor) {
     const s = getSelection();
@@ -1966,7 +2185,7 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     fmtBtn('S', t('fmt.strike') + ' · Ctrl+Shift+S', () => exec('strikeThrough'), 's'),
     fmtBtn(icon('code', 16), t('fmt.code') + ' · Ctrl+E', toggleInlineCode),
     fmtBtn(icon('pagelink', 16) + `<span>${t('fmt.pageLinkShort')}</span>`, t('fmt.pageLink') + ' · Ctrl+Shift+K', askPageLink, 'wide'),
-    fmtBtn(icon('link', 16), t('fmt.link') + ' · Ctrl+K', askLink),
+    fmtBtn(icon('link', 16) + `<span>${t('fmt.linkShort')}</span>`, t('fmt.link') + ' · Ctrl+K', askLink, 'wide'),
     fmtBtn('A', t('fmt.color'), askColor, 'color'));
 
   function updateFmtBar() {
@@ -2057,6 +2276,8 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       place(list, ref);
       select([list[list.length - 1].id]);
       els.get(list[list.length - 1].id)?.scrollIntoView({ block: 'nearest' });
+      // Вставили скриншот — сразу предлагаем забрать с него текст
+      if (ctx.ocr && list.length === 1) toast(t('ocr.pasted'), { icon: 'image', ms: 6000, action: t('ocr.extract'), onAction: () => ocrOf(list[0]) });
       return;
     }
     const json = cd.getData('application/x-liser');
@@ -2176,8 +2397,9 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
   renderCover();
   mountAll();
   record();
+  // Прокрутку сбрасываем до вставки и только если она была: иначе браузер раскладывал бы страницу дважды
+  if (scrollEl._y) { scrollEl.scrollTop = 0; scrollEl._y = 0; }
   scrollEl.replaceChildren(coverEl, pageEl);
-  scrollEl.scrollTop = 0;
 
   function flash(blockId) {
     if (!els.has(blockId)) return;
@@ -2194,6 +2416,14 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
     if (document.activeElement && els.get(bid)?.contains(document.activeElement)) return;
     refresh(byId.get(bid));
   });
+
+  blocksEl.addEventListener('focusout', closeSug, { signal });
+  scrollEl.addEventListener('scroll', closeSug, { signal, passive: true });
+  scrollEl.addEventListener('scroll', () => { if (bigCode.size && !hlScroll) hlScroll = setTimeout(rehighlightVisible, 120); }, { signal, passive: true });
+  if (store.settings.wordHints !== false) {
+    if (window.requestIdleCallback) requestIdleCallback(() => store.ensureVocab(), { timeout: 2500 });
+    else setTimeout(() => store.ensureVocab(), 1500);
+  }
 
   // Ссылки на страницу требуют прочитать все заметки — делаем это, когда страница уже показана
   if (window.requestIdleCallback) requestIdleCallback(() => renderBacklinks(), { timeout: 1200 });
@@ -2219,12 +2449,16 @@ export function mountEditor(scrollEl, pageId, page, ctx) {
       hideCard();
       clearTimeout(hist.timer);
       cancelAnimationFrame(hlFrame);
+      for (const tm of hlTimers.values()) clearTimeout(tm);
+      clearTimeout(hlScroll);
       cancelAnimationFrame(tocFrame);
       clearAllCode();
       band.remove();
       fmtBar.remove();
       slashEl.remove();
       wikiEl.remove();
+      sugEl.remove();
+      hideLinkCard();
     },
   };
 }

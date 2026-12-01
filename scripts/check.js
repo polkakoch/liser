@@ -11,7 +11,7 @@ const fail = (msg) => { failed = true; console.error('✗ ' + msg); };
 function files(dir, ext, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) files(p, ext, out);
+    if (e.isDirectory()) { if (e.name !== 'vendor' && e.name !== 'node_modules') files(p, ext, out); }
     else if (p.endsWith(ext)) out.push(p);
   }
   return out;

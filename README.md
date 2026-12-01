@@ -31,6 +31,7 @@
 - **Tasks** from every page in one view; **reminders** grouped by due date.
 - **Drawing** with pen, highlighter and eraser, including on top of images. Strokes are vector, so they stay sharp at any zoom.
 - **Images**: paste with `Ctrl+V`, drag & drop, resize, captions.
+- **Text from images**: paste a screenshot and take its text — or its table — into the note, or copy it. Works offline with the open-source [Tesseract](https://github.com/tesseract-ocr/tesseract) engine built into the app. Recognizes Russian and English (Latin letters); Hebrew isn't supported for this feature yet.
 - **Styling**: covers, page icons, block text and background colors, three fonts, full-width pages.
 - **Search** across all notes (`Ctrl+P`) and within a page (`Ctrl+F`).
 - **Themes**: light, dark and system, 7 accent colors, interface zoom from 50 % to 200 %.
@@ -85,6 +86,8 @@ npm run check        # syntax and translation completeness check
 npm run dist         # build the installer into dist/
 npm run dist:beta    # build "Liser Beta" into beta/ (installs separately, with its own data)
 ```
+
+`npm install` also places the text recognition engine and its language data into `src/renderer/vendor/ocr` (downloaded once, not stored in git).
 
 GitHub Actions builds on every push; pushing a `v*` tag publishes the installer to Releases.
 

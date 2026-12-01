@@ -42,6 +42,8 @@ const P = {
   monitor: '<rect x="3.5" y="4.5" width="17" height="11.5" rx="2"/><path d="M9 20h6M12 16v4"/>',
   download: '<path d="M12 4.5V15M7.5 11 12 15.5 16.5 11M5 19.5h14"/>',
   upload: '<path d="M12 15.5V5M7.5 9 12 4.5 16.5 9M5 19.5h14"/>',
+  external: '<path d="M13.5 4.5h6v6M19.5 4.5 11 13M17 14v4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 5 18V9a1.5 1.5 0 0 1 1.5-1.5h4"/>',
+  refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/>',
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2H9l2 2h7.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
   link: '<path d="M10.5 13.5a3.8 3.8 0 0 0 5.4 0l2.6-2.6a3.8 3.8 0 0 0-5.4-5.4l-1 1"/><path d="M13.5 10.5a3.8 3.8 0 0 0-5.4 0l-2.6 2.6a3.8 3.8 0 0 0 5.4 5.4l1-1"/>',
   back: '<path d="M19 12H5.5M11 6.5 5.5 12l5.5 5.5"/>',
@@ -61,6 +63,7 @@ const P = {
   table: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M3.5 14.5h17M10 9.5v10"/>',
   vocab: '<path d="M4.5 5.5h7.5v13H6a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M12 5.5h6a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-6"/><path d="M6.8 14.5 8.3 9l1.5 5.5M7.3 12.8h2M14.3 9.5h3.2M15.9 9.5c0 2.2-1 3.800-2 4.500M15 12.300c.6.900 1.500 1.500 2.500 1.800"/>',
   toc: '<path d="M4.5 6h1M8.5 6h11M6.5 12h1M10.5 12h9M6.5 18h1M10.5 18h9"/>',
+  arrowRight: '<path d="M5 12h13.5M13 6.5l5.5 5.5-5.5 5.5"/>',
   arrowUp:'<path d="M12 19V5.5M6.5 11 12 5.5l5.5 5.5"/>',
   arrowDown: '<path d="M12 5v13.5M6.5 13l5.5 5.5 5.5-5.5"/>',
   shuffle:'<path d="M4 7h3.500c4 0 5 10 9 10H20M4 17h3.500c1.500 0 2.500-1.400 3.300-3M17.500 4.500 20 7l-2.500 2.500M17.500 14.500 20 17l-2.500 2.500M13.200 10c.800-1.600 1.800-3 3.300-3H20"/>',
@@ -68,4 +71,17 @@ const P = {
 
 export function icon(name, size = 16) {
   return `<svg class="ic ic-${name}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || ''}</svg>`;
+}
+
+// Готовый узел иконки: разбираем SVG один раз и дальше только копируем — в длинных списках это заметно быстрее
+const nodes = new Map();
+export function iconNode(name, size = 16) {
+  const key = name + ':' + size;
+  let tpl = nodes.get(key);
+  if (!tpl) {
+    tpl = document.createElement('template');
+    tpl.innerHTML = icon(name, size);
+    nodes.set(key, tpl);
+  }
+  return tpl.content.firstChild.cloneNode(true);
 }

@@ -9,6 +9,8 @@
   <title>Liser</title>
   <link rel="icon" href="img/icon.png">
   <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/looks.css">
+  <link rel="stylesheet" href="css/welcome.css">
   <!-- Все модули грузятся параллельно, а не цепочкой импорт за импортом -->
   <link rel="modulepreload" href="js/app.js">
   <link rel="modulepreload" href="js/util.js">
@@ -27,8 +29,13 @@
   <link rel="modulepreload" href="js/views.js">
   <link rel="modulepreload" href="js/find.js">
   <link rel="modulepreload" href="js/graph.js">
+  <link rel="modulepreload" href="js/importer.js">
+  <link rel="modulepreload" href="js/ocr.js">
+  <link rel="modulepreload" href="js/welcome.js">
+  <link rel="modulepreload" href="js/wallpaper.js">
 </head>
 <body>
+  <div id="wall" hidden><div class="wall-img"></div><div class="wall-grain"></div></div>
   <div id="app">
     <aside id="sidebar"></aside>
     <div id="scrim"></div>

@@ -81,6 +81,11 @@ export const webApi = {
   async restore() {},
   async openExternal(url) { if (/^(https?:|mailto:)/i.test(url)) window.open(url, '_blank', 'noopener'); },
   async openDataDir() {},
+  async checkUpdate() { return { error: true }; },
+  async toggleWidget() { return false; },
+  widgetData() {},
+  async widgetHotkeys() { return null; },
+  async setWidgetHotkey() { return { ok: false }; },
   on(channel, fn) { (listeners[channel] ||= []).push(fn); },
 };
 

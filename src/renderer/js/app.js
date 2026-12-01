@@ -1,4 +1,4 @@
-import { h, $, clamp, fmtAgo, nextOccurrence } from './util.js';
+import { h, $, clamp, debounce, fmtAgo, nextOccurrence } from './util.js';
 import { icon } from './icons.js';
 import { t, tn, setLang, resolveLang } from './i18n.js';
 import * as store from './store.js';
@@ -8,6 +8,10 @@ import { openSearch, renderReminders, renderTasks, openTrash, openSettings } fro
 import { openFind, closeFind } from './find.js';
 import { renderGraph } from './graph.js';
 import { menu, toast, closePopovers, confirmBox } from './ui.js';
+import { runImport, droppedEntries, isImportable, fileEntries, importMenu } from './importer.js';
+import { openOcr, closeOcr } from './ocr.js';
+import { openWelcome } from './welcome.js';
+import { bakeWallpaper } from './wallpaper.js';
 
 const api = store.api;
 const scrollEl = $('#scroll');
@@ -30,6 +34,7 @@ const app = {
   toggleSidebar,
   setTheme,
   setAccent,
+  setLook,
   setZoom,
   zoomStep,
   setLang: changeLang,
@@ -37,6 +42,7 @@ const app = {
   openSearch: () => openSearch(app),
   openSettings: (section) => { settingsView = openSettings(app, section); },
   openTrash: (anchor) => openTrash(anchor, app),
+  openWelcome: () => openWelcome(app),
 };
 
 /* ───────────── Тема, акцент, масштаб, язык ───────────── */
@@ -46,10 +52,16 @@ const isDark = () => store.settings.theme === 'dark' || (store.settings.theme !=
 function applyTheme() {
   const dark = isDark();
   const root = document.documentElement;
+  // Смена темы после запуска — плавным перетеканием цветов, а не вспышкой
+  if (document.body.classList.contains('ready') && root.dataset.theme !== (dark ? 'dark' : 'light')) {
+    root.classList.add('theme-switch');
+    clearTimeout(applyTheme.timer);
+    applyTheme.timer = setTimeout(() => root.classList.remove('theme-switch'), 380);
+  }
   root.dataset.theme = dark ? 'dark' : 'light';
   root.dataset.accent = store.settings.accent || 'blue';
   root.style.colorScheme = dark ? 'dark' : 'light';
-  api.setTheme({ dark, zoom: store.settings.zoom });
+  api.setTheme({ dark, zoom: store.settings.zoom, wall: !!store.settings.wallpaper });
   dispatchEvent(new Event('themechange'));
 }
 
@@ -61,6 +73,43 @@ function setTheme(theme) {
 function setAccent(accent) {
   store.setSettings({ accent });
   applyTheme();
+}
+
+/* ── Оформление: стиль, кнопки, обои и эффект стекла ── */
+
+const EFFECTS = ['clear', 'glass', 'liquid', 'frost', 'film'];
+let wallToken = 0;
+
+function applyLook() {
+  const s = store.settings, root = document.documentElement;
+  root.dataset.style = s.style || 'classic';
+  root.dataset.buttons = s.buttons || 'default';
+  const wall = $('#wall');
+  const wp = s.wallpaper;
+  if (!wp) {
+    wall.hidden = true;
+    delete root.dataset.wall;
+    delete root.dataset.effect;
+    return;
+  }
+  const effect = EFFECTS.includes(s.wallEffect) ? s.wallEffect : 'glass';
+  root.style.setProperty('--panel', clamp(s.wallPanel ?? 0.72, 0.3, 0.97));
+  // Обои «запекаются» в маленькую картинку один раз (wallpaper.js) — без размытия на каждом кадре
+  const token = ++wallToken;
+  bakeWallpaper({ ...wp, effect, blur: s.wallBlur, assetUrl: api.assetUrl }).then((url) => {
+    if (token === wallToken) wall.querySelector('.wall-img').style.backgroundImage = `url("${url}")`;
+  }).catch((err) => console.error('wallpaper', err));
+  root.dataset.wall = '';
+  root.dataset.effect = effect;
+  wall.hidden = false;
+}
+
+// save: false — только показать (пока тянут ползунок), сохранить — потом одним разом
+function setLook(patch, save = true) {
+  const hadWall = !!store.settings.wallpaper;
+  if (save) store.setSettings(patch); else Object.assign(store.settings, patch);
+  applyLook();
+  if (hadWall !== !!store.settings.wallpaper) applyTheme();
 }
 
 // Отступ под системные кнопки окна (свернуть/развернуть/закрыть)
@@ -93,7 +142,7 @@ function setZoom(z) {
   if (z === store.settings.zoom) { showZoom(); return; }
   store.setSettings({ zoom: z });
   applyZoom();
-  api.setTheme({ dark: isDark(), zoom: z });
+  api.setTheme({ dark: isDark(), zoom: z, wall: !!store.settings.wallpaper });
   showZoom();
   dispatchEvent(new Event('zoomchange'));
 }
@@ -161,6 +210,7 @@ function toggleSidebar() {
 async function navigate(route, opts = {}) {
   closePopovers();
   closeFind();
+  closeOcr(); // панель распознавания вставляет в конкретный редактор — при любой перерисовке страницы закрываем
   if (route.type === 'page' && (!store.meta(route.id) || store.isTrashed(route.id))) {
     const first = store.firstPageId();
     route = first ? { type: 'page', id: first } : { type: 'empty' };
@@ -178,7 +228,9 @@ async function navigate(route, opts = {}) {
   let page = null, graph = null;
   if (route.type === 'page') {
     await store.flush();
+    performance.mark('nav-start');
     page = await store.loadPage(route.id);
+    performance.mark('nav-loaded');
     if (token !== navToken) return;
   } else if (route.type === 'graph') {
     graph = await store.linkGraph();
@@ -194,7 +246,12 @@ async function navigate(route, opts = {}) {
   if (narrowQuery.matches && narrowOpen) { narrowOpen = false; applySidebar(); }
 
   if (route.type === 'page') {
-    app.editor = mountEditor(scrollEl, route.id, page, { navigate: (id, blockId) => navigate({ type: 'page', id }, { blockId }), blockId: opts.blockId });
+    app.editor = mountEditor(scrollEl, route.id, page, {
+      navigate: (id, blockId) => navigate({ type: 'page', id }, { blockId }), blockId: opts.blockId,
+      importHere: (anchor) => importMenu(anchor, app, { parentId: route.id }),
+      ocr: (info) => openOcr(info),
+    });
+    performance.mark('nav-mounted');
     document.title = store.titleOf(route.id) + ' — Liser';
   } else if (route.type === 'reminders') {
     app.view = renderReminders(scrollEl, app);
@@ -215,7 +272,7 @@ async function navigate(route, opts = {}) {
   }
   if (scrollTop) scrollEl.scrollTop = scrollTop;
   renderTopbar();
-  sidebar.render();
+  sidebar.setActive();
   if (route.type !== 'empty') store.setSettings({ lastRoute: route });
 }
 
@@ -348,16 +405,21 @@ function onReminders(ids) {
 /* ───────────── Запуск ───────────── */
 
 async function boot() {
+  performance.mark('boot-start');
   const data = await api.load();
+  performance.mark('boot-loaded');
   store.info.systemLang = data.systemLang;
   Object.assign(store.settings, data.settings || {});
   setLang(resolveLang(store.settings.lang, data.systemLang));
   store.init(data);
   applyLang();
   applyZoom();
+  applyLook();
   applyTheme();
   applySidebar();
+  performance.mark('boot-applied');
   sidebar = mountSidebar($('#sidebar'), app);
+  performance.mark('boot-sidebar');
 
   const labels = { dirty: 'saving', saving: 'saving', saved: 'saved', error: 'saveError' };
   store.on('status', (s) => { statusEl.textContent = t(labels[s]); statusEl.dataset.state = s; });
@@ -373,13 +435,19 @@ async function boot() {
   narrowQuery.addEventListener('change', () => { narrowOpen = false; applySidebar(); });
   navigator.windowControlsOverlay?.addEventListener('geometrychange', applyWindowControls);
   addEventListener('resize', applyWindowControls);
+  const rebakeWall = debounce(() => { if (store.settings.wallpaper) applyLook(); }, 400);
+  addEventListener('resize', rebakeWall);
   applyWindowControls();
 
   $('#scrim').addEventListener('click', () => { narrowOpen = false; applySidebar(); });
+  // Запоминаем, прокручена ли страница: сброс прокрутки при переходе нужен только тогда (он стоит целой раскладки)
+  scrollEl.addEventListener('scroll', () => { scrollEl._y = scrollEl.scrollTop; }, { passive: true });
 
   const last = store.settings.lastRoute;
   await navigate(last && last.type ? last : { type: 'page', id: store.firstPageId() });
-  requestAnimationFrame(() => document.body.classList.add('ready'));
+  requestAnimationFrame(() => { document.body.classList.add('ready'); performance.mark('liser-ready'); setTimeout(() => performance.mark('liser-painted'), 0); });
+  // Самый первый запуск — приветствие с выбором оформления и коротким обучением
+  if (store.info.fresh && !store.settings.onboarded) openWelcome(app, { fresh: true });
 
   // Первый запуск после обновления
   const ver = store.info.version;
@@ -433,10 +501,79 @@ async function boot() {
   }, { passive: false });
 
   addEventListener('beforeunload', () => store.flushSync());
-  addEventListener('blur', () => store.flush());
-  document.addEventListener('visibilitychange', () => { if (document.hidden) store.flush(); });
+  addEventListener('blur', () => store.flush(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) store.flush(true); });
 
-  api.on('flush', () => store.flush());
+  // Подсказка при перетаскивании документов в окно (картинки — обычная вставка, их не подсвечиваем)
+  const dropHint = h('div', { class: 'drop-hint', hidden: true }, h('span', { html: icon('upload', 18) }), h('span', null, t('imp.drop')));
+  document.body.append(dropHint);
+  let dragDepth = 0;
+  const hideHint = () => { dragDepth = 0; dropHint.hidden = true; };
+  addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    dragDepth++;
+    const items = [...(e.dataTransfer.items || [])];
+    if (items.some((it) => it.kind === 'file' && !it.type.startsWith('image/'))) dropHint.hidden = false;
+  });
+  addEventListener('dragleave', () => { if (--dragDepth <= 0) hideHint(); });
+  addEventListener('drop', hideHint, true);
+  addEventListener('dragend', hideHint);
+
+  // Перетащенные в окно файлы, папки и архивы — импорт (картинки над страницей вставляет сам редактор)
+  addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  addEventListener('drop', (e) => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    const files = [...e.dataTransfer.files];
+    if (e.defaultPrevented) {
+      // Картинки уже вставил редактор — остальные файлы из той же пачки импортируем
+      const docs = files.filter((f) => isImportable(f.name));
+      if (docs.length) runImport(async () => fileEntries(docs), app);
+      return;
+    }
+    e.preventDefault();
+    const items = [...(e.dataTransfer.items || [])];
+    const hasDir = items.some((it) => it.webkitGetAsEntry?.()?.isDirectory);
+    if (!hasDir && !files.some((f) => isImportable(f.name))) return;
+    const row = e.target.closest?.('.tree .row');
+    runImport(droppedEntries(e.dataTransfer), app, { parentId: row?.dataset.id });
+  });
+
+  /* ── Виджет задач: окно Liser считает список и отдаёт его виджету, только пока тот открыт ── */
+  let widgetOn = false;
+  const pushWidget = debounce(async () => {
+    if (widgetOn) api.widgetData({ items: await store.widgetTodos(store.settings.widgetPage) });
+  }, 220);
+  api.on('widget-state', (on) => {
+    widgetOn = !!on;
+    store.settings.widget = { ...(store.settings.widget || {}), open: widgetOn }; // переключатель в настройках видит правду
+    if (on) pushWidget();
+  });
+  store.on('status', (st) => { if (st === 'saved') pushWidget(); });
+  store.on('tree', pushWidget);
+  store.on('title', pushWidget);
+  store.on('settings', (p) => { if ('widgetPage' in p) pushWidget(); });
+  api.on('widget-check', async ({ pageId, blockId, checked }) => {
+    if (await store.updateBlock(pageId, blockId, { checked })) store.flush();
+  });
+  api.on('widget-add', async (text) => {
+    let target = store.settings.widgetPage;
+    if (!target || !store.meta(target) || store.isTrashed(target)) {
+      // Без выбранной страницы задачи с виджета копятся во «Входящих»
+      target = store.settings.widgetInbox;
+      if (!target || !store.meta(target) || store.isTrashed(target)) {
+        target = store.createPage(null, { title: t('widget.inbox'), icon: '📥' }, { blocks: [] });
+        store.setSettings({ widgetInbox: target });
+      }
+    }
+    await store.addTodo(target, text);
+    await store.flush();
+    if (app.route.type === 'page' && app.route.id === target) navigate(app.route, { keepScroll: true });
+  });
+
+  api.on('update', (u) => toast(t('upd.available', { v: u.version }), {
+    icon: 'download', ms: 15000, actions: [{ label: t('upd.download'), onClick: () => api.openExternal(u.url) }],
+  }));
+  api.on('flush', () => store.flush(true));
   api.on('new-page', () => newPage());
   api.on('navigate', ({ pageId, blockId }) => navigate({ type: 'page', id: pageId }, { blockId }));
   api.on('reminder', onReminders);
