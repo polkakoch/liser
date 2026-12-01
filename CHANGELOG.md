@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.0 (in progress)
+## 1.4.0
 
 - Speed and memory (measured on 200 pages plus a 3000-block page):
   - Welcome tour no longer stutters: changing the theme took up to 227 ms per frame, now ~30 ms; the floating background is drawn without heavy blur.

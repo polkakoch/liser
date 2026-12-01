@@ -32,6 +32,12 @@
 - **Drawing** with pen, highlighter and eraser, including on top of images. Strokes are vector, so they stay sharp at any zoom.
 - **Images**: paste with `Ctrl+V`, drag & drop, resize, captions.
 - **Text from images**: paste a screenshot and take its text — or its table — into the note, or copy it. Works offline with the open-source [Tesseract](https://github.com/tesseract-ocr/tesseract) engine built into the app. Recognizes Russian and English (Latin letters); Hebrew isn't supported for this feature yet.
+- **Import**: Notion (the exported zip, with a short guide in the app), Markdown files and Obsidian folders, CSV/TSV, Excel and HTML. Nested pages, links between pages, images and databases (as tables) come across. Drag files into the window or use Settings → Data → Import.
+- **Tasks widget** on the desktop: a small rounded window with your to-dos. Check and add tasks without opening Liser; `Ctrl+Alt+L` shows or hides it from any app, even when Liser is in the tray.
+- **Looks**: four styles (Classic, Soft, Crisp, Paper), five button variants, and wallpapers — built-in gradients or your own image — with Glass, Liquid glass, Frosted or Film effects.
+- **Word suggestions**: start a word and Liser offers to finish it with words from your other notes (`Tab` inserts). Search suggests words the same way.
+- **Links on words**: select text and press “Link” (`Ctrl+K`) to paste a web address or pick one of your pages; hovering a link shows a card with Open, Edit, Copy and Remove.
+- **Quick start**: a welcome tour on first launch, ready-made templates on empty pages, and an optional once-a-day update check (only the version number is requested).
 - **Styling**: covers, page icons, block text and background colors, three fonts, full-width pages.
 - **Search** across all notes (`Ctrl+P`) and within a page (`Ctrl+F`).
 - **Themes**: light, dark and system, 7 accent colors, interface zoom from 50 % to 200 %.
@@ -69,6 +75,7 @@ Notes are stored in `%APPDATA%\Liser\data` — one JSON file per page, images in
 | `Ctrl+Shift+↑/↓` | Move block |
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Ctrl+\` | Hide the sidebar |
+| `Ctrl+Alt+L` | Show / hide the tasks widget (from any app) |
 | `Ctrl+,` | Settings |
 | `Ctrl` + `+` / `−` / `0` | Zoom in / out / reset |
 
